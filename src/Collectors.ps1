@@ -1,0 +1,646 @@
+#Requires -Version 5.1
+Set-StrictMode -Version Latest
+
+function Get-LdapScalar {
+    param(
+        [System.DirectoryServices.ResultPropertyCollection]$Properties,
+        [string]$AttributeName
+    )
+
+    if (-not $Properties.Contains($AttributeName)) { return $null }
+    $values = $Properties[$AttributeName]
+    if ($null -eq $values -or $values.Count -eq 0) { return $null }
+    return $values[0]
+}
+
+function ConvertFrom-AdDurationMinutes {
+    param([AllowNull()][object]$RawTicks)
+
+    if ($null -eq $RawTicks) { return $null }
+    [int64]$ticks = 0
+    if ($RawTicks -is [int64] -or $RawTicks -is [int32]) {
+        $ticks = [int64]$RawTicks
+    }
+    elseif (-not [int64]::TryParse([string]$RawTicks, [ref]$ticks)) {
+        return $null
+    }
+
+    if ($ticks -eq 0 -or $ticks -eq [int64]::MinValue) { return $null }
+    return [math]::Round([math]::Abs($ticks) / 600000000.0, 2)
+}
+
+function Escape-LdapFilterValue {
+    param([string]$InputText)
+
+    $escaped = $InputText.Replace('\', '\5c')
+    $escaped = $escaped.Replace('*', '\2a')
+    $escaped = $escaped.Replace('(', '\28')
+    $escaped = $escaped.Replace(')', '\29')
+    $escaped = $escaped.Replace([char]0, '\00')
+    return $escaped
+}
+
+function Get-AdAccountEvidence {
+    [CmdletBinding()]
+    param(
+        [string]$DomainName,
+        [string]$SearchBaseDn,
+        [string[]]$PrivilegedGroupNames = @(
+            'Domain Admins', 'Enterprise Admins', 'Schema Admins', 'Administrators',
+            'Account Operators', 'Backup Operators', 'Server Operators',
+            'DnsAdmins', 'Group Policy Creator Owners'
+        )
+    )
+
+    $rootDn = $SearchBaseDn
+    $resolvedDomain = $DomainName
+
+    if ([string]::IsNullOrWhiteSpace($rootDn)) {
+        try {
+            $adDomain = if ([string]::IsNullOrWhiteSpace($DomainName)) {
+                [System.DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain()
+            }
+            else {
+                $ctx = [System.DirectoryServices.ActiveDirectory.DirectoryContext]::new(
+                    [System.DirectoryServices.ActiveDirectory.DirectoryContextType]::Domain,
+                    $DomainName
+                )
+                [System.DirectoryServices.ActiveDirectory.Domain]::GetDomain($ctx)
+            }
+            $resolvedDomain = $adDomain.Name
+            $rootDn = $adDomain.GetDirectoryEntry().Properties['distinguishedName'].Value
+        }
+        catch [System.DirectoryServices.ActiveDirectory.ActiveDirectoryObjectNotFoundException] {
+            return [PSCustomObject]@{
+                Status               = 'NOT_COLLECTED'
+                Reason               = 'Computer is not joined to an Active Directory domain'
+                Detail               = 'Skipped (computer is not domain-joined).'
+                Domain               = ''
+                Users                = @()
+                PrivilegedMembers    = @()
+                DomainPasswordPolicy = @()
+            }
+        }
+        catch [System.DirectoryServices.ActiveDirectory.ActiveDirectoryOperationException] {
+            return [PSCustomObject]@{
+                Status               = 'NOT_COLLECTED'
+                Reason               = 'Domain could not be contacted'
+                Detail               = "Skipped (domain '$DomainName' unreachable)."
+                Domain               = $DomainName
+                Users                = @()
+                PrivilegedMembers    = @()
+                DomainPasswordPolicy = @()
+            }
+        }
+    }
+
+    $ldapRootPath = if ([string]::IsNullOrWhiteSpace($resolvedDomain)) { "LDAP://$rootDn" } else { "LDAP://$resolvedDomain/$rootDn" }
+    $users = [System.Collections.Generic.List[object]]::new()
+    $privMembers = [System.Collections.Generic.List[object]]::new()
+    $policies = [System.Collections.Generic.List[object]]::new()
+
+    $rootEntry = [System.DirectoryServices.DirectoryEntry]::new($ldapRootPath)
+    try {
+        # PageSize avoids silent truncation at AD's default 1000-object MaxPageSize limit.
+        $userSearcher = [System.DirectoryServices.DirectorySearcher]::new($rootEntry)
+        $userSearcher.Filter = '(&(objectCategory=person)(objectClass=user))'
+        $userSearcher.SearchScope = [System.DirectoryServices.SearchScope]::Subtree
+        $userSearcher.PageSize = 1000
+        $userSearcher.CacheResults = $false
+
+        foreach ($attr in @(
+            'samaccountname', 'userprincipalname', 'displayname', 'employeeid',
+            'mail', 'department', 'title', 'distinguishedname', 'objectsid',
+            'useraccountcontrol', 'whencreated', 'whenchanged', 'pwdlastset',
+            'lastlogontimestamp', 'accountexpires', 'admincount', 'serviceprincipalname'
+        )) {
+            [void]$userSearcher.PropertiesToLoad.Add($attr)
+        }
+
+        $userResults = $userSearcher.FindAll()
+        try {
+            foreach ($sr in $userResults) {
+                $props = $sr.Properties
+                $sidBytes = Get-LdapScalar -Properties $props -AttributeName 'objectsid'
+                $sidString = if ($sidBytes -is [byte[]]) { [System.Security.Principal.SecurityIdentifier]::new($sidBytes, 0).Value } else { '' }
+                $uac = ConvertFrom-UacFlags -UserAccountControl ([int](Get-LdapScalar -Properties $props -AttributeName 'useraccountcontrol'))
+                $whenCreated = Get-LdapScalar -Properties $props -AttributeName 'whencreated'
+                $whenChanged = Get-LdapScalar -Properties $props -AttributeName 'whenchanged'
+                $spnCount = if ($props.Contains('serviceprincipalname')) { $props['serviceprincipalname'].Count } else { 0 }
+                $lastLogonIso = ConvertFrom-AdFileTime -FileTime (Get-LdapScalar -Properties $props -AttributeName 'lastlogontimestamp')
+
+                $users.Add([PSCustomObject]@{
+                    Domain                = $resolvedDomain
+                    SamAccountName        = [string](Get-LdapScalar -Properties $props -AttributeName 'samaccountname')
+                    UserPrincipalName     = [string](Get-LdapScalar -Properties $props -AttributeName 'userprincipalname')
+                    DisplayName           = [string](Get-LdapScalar -Properties $props -AttributeName 'displayname')
+                    EmployeeId            = [string](Get-LdapScalar -Properties $props -AttributeName 'employeeid')
+                    Mail                  = [string](Get-LdapScalar -Properties $props -AttributeName 'mail')
+                    Department            = [string](Get-LdapScalar -Properties $props -AttributeName 'department')
+                    Title                 = [string](Get-LdapScalar -Properties $props -AttributeName 'title')
+                    ObjectSid             = $sidString
+                    IsEnabled             = $uac.IsEnabled
+                    PasswordNeverExpires  = $uac.PasswordNeverExpires
+                    PasswordNotRequired   = $uac.PasswordNotRequired
+                    ReversibleEncryption  = $uac.ReversibleEncryption
+                    SmartCardRequired     = $uac.SmartCardRequired
+                    TrustedForDelegation  = $uac.TrustedForDelegation
+                    DoesNotRequirePreAuth = $uac.DoesNotRequirePreAuth
+                    UacRaw                = $uac.UacRaw
+                    AdminCount            = Get-LdapScalar -Properties $props -AttributeName 'admincount'
+                    HasSpn                = ($spnCount -gt 0)
+                    WhenCreatedUtc        = if ($whenCreated -is [DateTime]) { $whenCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) } else { $null }
+                    WhenChangedUtc        = if ($whenChanged -is [DateTime]) { $whenChanged.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) } else { $null }
+                    PasswordLastSetUtc    = ConvertFrom-AdFileTime -FileTime (Get-LdapScalar -Properties $props -AttributeName 'pwdlastset')
+                    # lastLogonTimestamp replicates every 9-14 days; suitable for inactivity testing, not exact login forensics.
+                    LastLogonTimestampUtc = if ($null -ne $lastLogonIso) { $lastLogonIso } else { 'unavailable' }
+                    AccountExpiresUtc     = ConvertFrom-AdFileTime -FileTime (Get-LdapScalar -Properties $props -AttributeName 'accountexpires')
+                    DistinguishedName     = [string](Get-LdapScalar -Properties $props -AttributeName 'distinguishedname')
+                })
+            }
+        }
+        finally {
+            $userResults.Dispose()
+            $userSearcher.Dispose()
+        }
+
+        foreach ($groupName in $PrivilegedGroupNames) {
+            $groupSearcher = [System.DirectoryServices.DirectorySearcher]::new($rootEntry)
+            $groupSearcher.Filter = "(&(objectCategory=group)(samAccountName=$(Escape-LdapFilterValue $groupName)))"
+            $groupSearcher.SearchScope = [System.DirectoryServices.SearchScope]::Subtree
+            foreach ($attr in @('distinguishedname', 'objectsid', 'member')) { [void]$groupSearcher.PropertiesToLoad.Add($attr) }
+
+            $groupHit = $groupSearcher.FindOne()
+            $groupSearcher.Dispose()
+            if ($null -eq $groupHit) { continue }
+
+            $groupDn = [string](Get-LdapScalar -Properties $groupHit.Properties -AttributeName 'distinguishedname')
+            $directDns = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+            if ($groupHit.Properties.Contains('member')) {
+                foreach ($memberDn in $groupHit.Properties['member']) {
+                    $dnStr = [string]$memberDn
+                    [void]$directDns.Add($dnStr)
+
+                    # Cross-forest ForeignSecurityPrincipals are skipped by LDAP_MATCHING_RULE_IN_CHAIN.
+                    if ($dnStr -match 'CN=ForeignSecurityPrincipals,') {
+                        $fspSid = if ($dnStr -match '^CN=(S-1-[0-9-]+),') { $Matches[1] } else { '' }
+                        $privMembers.Add([PSCustomObject]@{
+                            Domain                     = $resolvedDomain
+                            PrivilegedGroup            = $groupName
+                            MemberSamAccountName       = ''
+                            MemberObjectClass          = 'foreignSecurityPrincipal'
+                            MemberSid                  = $fspSid
+                            IsEnabled                  = $null
+                            IsDirectMember             = $true
+                            IsForeignSecurityPrincipal = $true
+                            MemberDistinguishedName    = $dnStr
+                        })
+                    }
+                }
+            }
+
+            $chainSearcher = [System.DirectoryServices.DirectorySearcher]::new($rootEntry)
+            $chainSearcher.Filter = "(&(|(objectCategory=person)(objectCategory=computer))(memberOf:1.2.840.113556.1.4.1941:=$(Escape-LdapFilterValue $groupDn)))"
+            $chainSearcher.SearchScope = [System.DirectoryServices.SearchScope]::Subtree
+            $chainSearcher.PageSize = 1000
+            $chainSearcher.CacheResults = $false
+            foreach ($attr in @('samaccountname', 'objectclass', 'objectsid', 'useraccountcontrol', 'distinguishedname')) {
+                [void]$chainSearcher.PropertiesToLoad.Add($attr)
+            }
+
+            $chainResults = $chainSearcher.FindAll()
+            try {
+                foreach ($memberHit in $chainResults) {
+                    $mProps = $memberHit.Properties
+                    $mDn = [string](Get-LdapScalar -Properties $mProps -AttributeName 'distinguishedname')
+                    $mSidBytes = Get-LdapScalar -Properties $mProps -AttributeName 'objectsid'
+                    $mSid = if ($mSidBytes -is [byte[]]) { [System.Security.Principal.SecurityIdentifier]::new($mSidBytes, 0).Value } else { '' }
+                    $mUacRaw = Get-LdapScalar -Properties $mProps -AttributeName 'useraccountcontrol'
+                    $mEnabled = if ($null -ne $mUacRaw) { -not [bool]([int]$mUacRaw -band 0x0002) } else { $null }
+                    $mClass = if ($mProps.Contains('objectclass') -and $mProps['objectclass'].Count -gt 0) {
+                        [string]$mProps['objectclass'][$mProps['objectclass'].Count - 1]
+                    } else { '' }
+
+                    $privMembers.Add([PSCustomObject]@{
+                        Domain                     = $resolvedDomain
+                        PrivilegedGroup            = $groupName
+                        MemberSamAccountName       = [string](Get-LdapScalar -Properties $mProps -AttributeName 'samaccountname')
+                        MemberObjectClass          = $mClass
+                        MemberSid                  = $mSid
+                        IsEnabled                  = $mEnabled
+                        IsDirectMember             = $directDns.Contains($mDn)
+                        IsForeignSecurityPrincipal = $false
+                        MemberDistinguishedName    = $mDn
+                    })
+                }
+            }
+            finally {
+                $chainResults.Dispose()
+                $chainSearcher.Dispose()
+            }
+        }
+
+        $policySearcher = [System.DirectoryServices.DirectorySearcher]::new($rootEntry)
+        $policySearcher.Filter = '(objectClass=domainDNS)'
+        $policySearcher.SearchScope = [System.DirectoryServices.SearchScope]::Base
+        foreach ($attr in @('minpwdlength', 'pwdhistorylength', 'maxpwdage', 'minpwdage', 'lockoutthreshold', 'lockoutduration', 'lockoutobservationwindow', 'pwdproperties', 'distinguishedname')) {
+            [void]$policySearcher.PropertiesToLoad.Add($attr)
+        }
+        $domainPolicyHit = $policySearcher.FindOne()
+        $policySearcher.Dispose()
+
+        if ($null -ne $domainPolicyHit) {
+            $dp = $domainPolicyHit.Properties
+            $pwdProps = [int](Get-LdapScalar -Properties $dp -AttributeName 'pwdproperties')
+            $policies.Add([PSCustomObject]@{
+                Domain                     = $resolvedDomain
+                PolicyType                 = 'DefaultDomainPolicy'
+                PolicyName                 = $resolvedDomain
+                Precedence                 = $null
+                MinPasswordLength          = Get-LdapScalar -Properties $dp -AttributeName 'minpwdlength'
+                PasswordHistoryCount       = Get-LdapScalar -Properties $dp -AttributeName 'pwdhistorylength'
+                MaxPasswordAgeMinutes      = ConvertFrom-AdDurationMinutes (Get-LdapScalar -Properties $dp -AttributeName 'maxpwdage')
+                MinPasswordAgeMinutes      = ConvertFrom-AdDurationMinutes (Get-LdapScalar -Properties $dp -AttributeName 'minpwdage')
+                LockoutThreshold           = Get-LdapScalar -Properties $dp -AttributeName 'lockoutthreshold'
+                LockoutDurationMinutes     = ConvertFrom-AdDurationMinutes (Get-LdapScalar -Properties $dp -AttributeName 'lockoutduration')
+                LockoutObservationMinutes  = ConvertFrom-AdDurationMinutes (Get-LdapScalar -Properties $dp -AttributeName 'lockoutobservationwindow')
+                ComplexityEnabled          = [bool]($pwdProps -band 0x01)
+                ReversibleEncryptionStored = [bool]($pwdProps -band 0x10)
+                AppliesTo                  = $rootDn
+            })
+        }
+
+        $psoSearcher = [System.DirectoryServices.DirectorySearcher]::new($rootEntry)
+        $psoSearcher.Filter = '(objectClass=msDS-PasswordSettings)'
+        $psoSearcher.SearchScope = [System.DirectoryServices.SearchScope]::Subtree
+        foreach ($attr in @('cn', 'msds-passwordsettingsprecedence', 'msds-minimumpasswordlength', 'msds-passwordhistorylength', 'msds-maximumpasswordage', 'msds-minimumpasswordage', 'msds-lockoutthreshold', 'msds-lockoutduration', 'msds-lockoutobservationwindow', 'msds-passwordcomplexityenabled', 'msds-passwordreversibleencryptionenabled', 'msds-psoappliesto')) {
+            [void]$psoSearcher.PropertiesToLoad.Add($attr)
+        }
+
+        $psoResults = $psoSearcher.FindAll()
+        try {
+            foreach ($psoHit in $psoResults) {
+                $pp = $psoHit.Properties
+                $applies = if ($pp.Contains('msds-psoappliesto')) { (@($pp['msds-psoappliesto']) -join '; ') } else { '' }
+                $policies.Add([PSCustomObject]@{
+                    Domain                     = $resolvedDomain
+                    PolicyType                 = 'FineGrainedPSO'
+                    PolicyName                 = [string](Get-LdapScalar -Properties $pp -AttributeName 'cn')
+                    Precedence                 = Get-LdapScalar -Properties $pp -AttributeName 'msds-passwordsettingsprecedence'
+                    MinPasswordLength          = Get-LdapScalar -Properties $pp -AttributeName 'msds-minimumpasswordlength'
+                    PasswordHistoryCount       = Get-LdapScalar -Properties $pp -AttributeName 'msds-passwordhistorylength'
+                    MaxPasswordAgeMinutes      = ConvertFrom-AdDurationMinutes (Get-LdapScalar -Properties $pp -AttributeName 'msds-maximumpasswordage')
+                    MinPasswordAgeMinutes      = ConvertFrom-AdDurationMinutes (Get-LdapScalar -Properties $pp -AttributeName 'msds-minimumpasswordage')
+                    LockoutThreshold           = Get-LdapScalar -Properties $pp -AttributeName 'msds-lockoutthreshold'
+                    LockoutDurationMinutes     = ConvertFrom-AdDurationMinutes (Get-LdapScalar -Properties $pp -AttributeName 'msds-lockoutduration')
+                    LockoutObservationMinutes  = ConvertFrom-AdDurationMinutes (Get-LdapScalar -Properties $pp -AttributeName 'msds-lockoutobservationwindow')
+                    ComplexityEnabled          = [bool](Get-LdapScalar -Properties $pp -AttributeName 'msds-passwordcomplexityenabled')
+                    ReversibleEncryptionStored = [bool](Get-LdapScalar -Properties $pp -AttributeName 'msds-passwordreversibleencryptionenabled')
+                    AppliesTo                  = $applies
+                })
+            }
+        }
+        finally {
+            $psoResults.Dispose()
+            $psoSearcher.Dispose()
+        }
+    }
+    finally {
+        $rootEntry.Dispose()
+    }
+
+    return [PSCustomObject]@{
+        Status               = 'COLLECTED'
+        Reason               = ''
+        Detail               = "$($users.Count) users, $($privMembers.Count) privileged memberships, $($policies.Count) password policies ($resolvedDomain)."
+        Domain               = $resolvedDomain
+        Users                = @($users | Sort-Object -Property SamAccountName, ObjectSid)
+        PrivilegedMembers    = @($privMembers | Sort-Object -Property PrivilegedGroup, MemberSamAccountName, MemberSid)
+        DomainPasswordPolicy = @($policies | Sort-Object -Property PolicyType, Precedence, PolicyName)
+    }
+}
+
+function Get-ComProperty {
+    param([object]$ComObject, [string]$PropertyName)
+
+    return $ComObject.GetType().InvokeMember(
+        $PropertyName,
+        [System.Reflection.BindingFlags]::GetProperty,
+        $null,
+        $ComObject,
+        $null
+    )
+}
+
+function Get-LocalHostAccessEvidence {
+    [CmdletBinding()]
+    param()
+
+    $hostName = $env:COMPUTERNAME
+    $localUsers = [System.Collections.Generic.List[object]]::new()
+    $localAdmins = [System.Collections.Generic.List[object]]::new()
+    $auditPolicies = [System.Collections.Generic.List[object]]::new()
+
+    if (Get-Command -Name 'Get-LocalUser' -ErrorAction SilentlyContinue) {
+        foreach ($acct in (Get-LocalUser)) {
+            $localUsers.Add([PSCustomObject]@{
+                HostName           = $hostName
+                AccountName        = $acct.Name
+                Sid                = $acct.SID.Value
+                IsEnabled          = [bool]$acct.Enabled
+                PasswordRequired   = [bool]$acct.PasswordRequired
+                UserMayChangePwd   = [bool]$acct.UserMayChangePassword
+                PasswordLastSetUtc = if ($acct.PasswordLastSet) { $acct.PasswordLastSet.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) } else { $null }
+                PasswordExpiresUtc = if ($acct.PasswordExpires) { $acct.PasswordExpires.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) } else { $null }
+                LastLogonUtc       = if ($acct.LastLogon) { $acct.LastLogon.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) } else { 'unavailable' }
+                AccountExpiresUtc  = if ($acct.AccountExpires) { $acct.AccountExpires.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) } else { $null }
+                PrincipalSource    = [string]$acct.PrincipalSource
+                Description        = [string]$acct.Description
+            })
+        }
+    }
+    else {
+        foreach ($acct in (Get-CimInstance -ClassName 'Win32_UserAccount' -Filter 'LocalAccount = TRUE')) {
+            $localUsers.Add([PSCustomObject]@{
+                HostName           = $hostName
+                AccountName        = [string]$acct.Name
+                Sid                = [string]$acct.SID
+                IsEnabled          = -not [bool]$acct.Disabled
+                PasswordRequired   = [bool]$acct.PasswordRequired
+                UserMayChangePwd   = [bool]$acct.PasswordChangeable
+                PasswordLastSetUtc = $null
+                PasswordExpiresUtc = $null
+                LastLogonUtc       = 'unavailable'
+                AccountExpiresUtc  = $null
+                PrincipalSource    = 'Local'
+                Description        = [string]$acct.Description
+            })
+        }
+    }
+
+    # Resolve Administrators via S-1-5-32-544 and WinNT ADSI so localized group names work and
+    # orphaned SIDs are reported instead of triggering Get-LocalGroupMember's comparison crash.
+    $adminSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $adminGroupLeaf = ($adminSid.Translate([System.Security.Principal.NTAccount]).Value -split '\\')[-1]
+
+    $adsiGroup = [ADSI]"WinNT://./$adminGroupLeaf,group"
+    foreach ($rawMember in $adsiGroup.Invoke('Members')) {
+        $sidBytes = Get-ComProperty -ComObject $rawMember -PropertyName 'objectSid'
+        $memberClass = [string](Get-ComProperty -ComObject $rawMember -PropertyName 'Class')
+        $adsPath = [string](Get-ComProperty -ComObject $rawMember -PropertyName 'ADsPath')
+
+        $sidObj = [System.Security.Principal.SecurityIdentifier]::new([byte[]]$sidBytes, 0)
+        $sidValue = $sidObj.Value
+        $isOrphaned = $false
+        $resolvedName = ''
+
+        try {
+            $resolvedName = $sidObj.Translate([System.Security.Principal.NTAccount]).Value
+        }
+        catch [System.Security.Principal.IdentityNotMappedException] {
+            $isOrphaned = $true
+            $resolvedName = $sidValue
+        }
+
+        $localAdmins.Add([PSCustomObject]@{
+            HostName       = $hostName
+            GroupName      = $adminGroupLeaf
+            GroupSid       = 'S-1-5-32-544'
+            PrincipalName  = $resolvedName
+            PrincipalSid   = $sidValue
+            MemberClass    = if ($isOrphaned) { 'UnresolvedSid' } else { $memberClass }
+            IsOrphanedSid  = $isOrphaned
+            IsBuiltInAdmin = $sidValue.EndsWith('-500', [System.StringComparison]::Ordinal)
+            AdsiPath       = $adsPath
+        })
+    }
+
+    $passwordPolicy = @(Get-Win32PasswordModals)
+
+    # PS 5.1 turns native stderr into terminating ErrorRecords when $ErrorActionPreference is 'Stop'.
+    $auditPolicyStatus = 'COLLECTED'
+    $auditPolicyReason = ''
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $auditPolRaw = & auditpol.exe /get /category:* /r 2>&1
+        $auditExitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+
+    if ($auditExitCode -ne 0) {
+        $auditPolicyStatus = 'NOT_COLLECTED'
+        $auditPolicyReason = 'Access denied (requires elevation)'
+    }
+    else {
+        $csvLines = @($auditPolRaw | Where-Object { $_ -is [string] -and -not [string]::IsNullOrWhiteSpace($_) })
+        if ($csvLines.Count -gt 1) {
+            foreach ($row in ($csvLines | ConvertFrom-Csv)) {
+                $auditPolicies.Add([PSCustomObject]@{
+                    HostName         = $hostName
+                    PolicyTarget     = [string]$row.'Policy Target'
+                    Subcategory      = [string]$row.'Subcategory'
+                    SubcategoryGuid  = [string]$row.'Subcategory GUID'
+                    InclusionSetting = [string]$row.'Inclusion Setting'
+                    ExclusionSetting = [string]$row.'Exclusion Setting'
+                })
+            }
+        }
+    }
+
+    $overallStatus = if ($auditPolicyStatus -eq 'COLLECTED') { 'COLLECTED' } else { 'PARTIAL' }
+    $detailText = if ($auditPolicyStatus -eq 'COLLECTED') {
+        "$($localUsers.Count) local users, $($localAdmins.Count) administrators, $($auditPolicies.Count) audit subcategories."
+    }
+    else {
+        "$($localUsers.Count) local users, $($localAdmins.Count) administrators. Audit policy not collected (requires elevation)."
+    }
+
+    return [PSCustomObject]@{
+        Status              = $overallStatus
+        AuditPolicyStatus   = $auditPolicyStatus
+        AuditPolicyReason   = $auditPolicyReason
+        Detail              = $detailText
+        LocalUsers          = @($localUsers | Sort-Object -Property AccountName, Sid)
+        LocalAdmins         = @($localAdmins | Sort-Object -Property PrincipalSid, PrincipalName)
+        LocalPasswordPolicy = $passwordPolicy
+        AuditPolicy         = @($auditPolicies | Sort-Object -Property Subcategory, SubcategoryGuid)
+    }
+}
+
+function Get-EventDataMap {
+    param([System.Diagnostics.Eventing.Reader.EventRecord]$Record)
+
+    $map = @{}
+    $xml = [xml]$Record.ToXml()
+    $eventDataNode = $xml.Event.EventData
+    if ($null -eq $eventDataNode -or $null -eq $eventDataNode.Data) { return $map }
+
+    foreach ($node in @($eventDataNode.Data)) {
+        if ($node.Attributes -and $node.Attributes['Name']) {
+            $map[$node.Attributes['Name'].Value] = [string]$node.'#text'
+        }
+    }
+    return $map
+}
+
+function Get-SecurityChangeEvents {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][DateTimeOffset]$PeriodStartUtc,
+        [Parameter(Mandatory)][DateTimeOffset]$PeriodEndUtc,
+        [int[]]$EventIds = @(1102, 4720, 4722, 4725, 4726, 4728, 4729, 4732, 4733, 4756, 4757),
+        [int]$MaxEvents = 25000
+    )
+
+    $eventLabels = @{
+        1102 = 'AuditLogCleared'
+        4720 = 'UserCreated'
+        4722 = 'UserEnabled'
+        4725 = 'UserDisabled'
+        4726 = 'UserDeleted'
+        4728 = 'GlobalGroupMemberAdded'
+        4729 = 'GlobalGroupMemberRemoved'
+        4732 = 'LocalGroupMemberAdded'
+        4733 = 'LocalGroupMemberRemoved'
+        4756 = 'UniversalGroupMemberAdded'
+        4757 = 'UniversalGroupMemberRemoved'
+    }
+
+    # Probe log readability and retention boundary before filtering; FilterHashtable can surface
+    # NoMatchingEventsFound instead of UnauthorizedAccessException when called without elevation.
+    $oldestAvailableUtc = $null
+    $coversFullPeriod = $false
+    try {
+        $oldestEvent = Get-WinEvent -LogName 'Security' -Oldest -MaxEvents 1 -ErrorAction Stop
+        if ($null -ne $oldestEvent -and $null -ne $oldestEvent.TimeCreated) {
+            $oldestAvailableUtc = [DateTimeOffset]$oldestEvent.TimeCreated.ToUniversalTime()
+            $coversFullPeriod = ($oldestAvailableUtc -le $PeriodStartUtc)
+        }
+    }
+    catch [System.Exception] {
+        if ($_.Exception -is [System.UnauthorizedAccessException] -or
+            $_.FullyQualifiedErrorId -like 'System.UnauthorizedAccessException,*' -or
+            $_.Exception.Message -match 'Access is denied|unauthorized operation') {
+            return [PSCustomObject]@{
+                Status                  = 'NOT_COLLECTED'
+                Reason                  = 'Access denied (requires elevation or Event Log Readers)'
+                Detail                  = 'Security log not collected (access denied; requires elevation).'
+                OldestAvailableEventUtc = $null
+                CoversFullPeriod        = $false
+                Truncated               = $false
+                Events                  = @()
+            }
+        }
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound,*') {
+            return [PSCustomObject]@{
+                Status                  = 'PARTIAL_LOG_COVERAGE'
+                Reason                  = 'Security log contains no retained events'
+                Detail                  = '0 events; Security log is empty and does not cover the requested period.'
+                OldestAvailableEventUtc = $null
+                CoversFullPeriod        = $false
+                Truncated               = $false
+                Events                  = @()
+            }
+        }
+        throw
+    }
+
+    $oldestDateLabel = if ($null -ne $oldestAvailableUtc) { $oldestAvailableUtc.ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture) } else { 'unknown' }
+    $oldestIso = if ($null -ne $oldestAvailableUtc) { $oldestAvailableUtc.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) } else { $null }
+    $periodStartLabel = $PeriodStartUtc.ToUniversalTime().ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+
+    $filter = @{
+        LogName   = 'Security'
+        Id        = $EventIds
+        StartTime = $PeriodStartUtc.LocalDateTime
+        EndTime   = $PeriodEndUtc.LocalDateTime
+    }
+
+    $records = [System.Collections.Generic.List[object]]::new()
+    $rawEvents = $null
+
+    try {
+        $rawEvents = Get-WinEvent -FilterHashtable $filter -MaxEvents $MaxEvents -ErrorAction Stop
+    }
+    catch [System.Exception] {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound,*') {
+            if ($coversFullPeriod) {
+                return [PSCustomObject]@{
+                    Status                  = 'NO_EVENTS_IN_WINDOW'
+                    Reason                  = ''
+                    Detail                  = "0 matching events. Log retained back to $oldestDateLabel (covers full period)."
+                    OldestAvailableEventUtc = $oldestIso
+                    CoversFullPeriod        = $true
+                    Truncated               = $false
+                    Events                  = @()
+                }
+            }
+            return [PSCustomObject]@{
+                Status                  = 'PARTIAL_LOG_COVERAGE'
+                Reason                  = "Log only retained back to $oldestDateLabel"
+                Detail                  = "0 matching events. Log only goes back to $oldestDateLabel (period starts $periodStartLabel)."
+                OldestAvailableEventUtc = $oldestIso
+                CoversFullPeriod        = $false
+                Truncated               = $false
+                Events                  = @()
+            }
+        }
+        if ($_.Exception -is [System.UnauthorizedAccessException] -or $_.Exception.Message -match 'Access is denied|unauthorized operation') {
+            return [PSCustomObject]@{
+                Status                  = 'NOT_COLLECTED'
+                Reason                  = 'Access denied (requires elevation or Event Log Readers)'
+                Detail                  = 'Security log not collected (access denied; requires elevation).'
+                OldestAvailableEventUtc = $null
+                CoversFullPeriod        = $false
+                Truncated               = $false
+                Events                  = @()
+            }
+        }
+        throw
+    }
+
+    foreach ($evt in $rawEvents) {
+        $fields = Get-EventDataMap -Record $evt
+        $eventTimeUtc = if ($evt.TimeCreated) {
+            $evt.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
+        } else { '' }
+
+        $actorDomain = if ($fields.ContainsKey('SubjectDomainName')) { $fields['SubjectDomainName'] } else { '' }
+        $actorUser = if ($fields.ContainsKey('SubjectUserName')) { $fields['SubjectUserName'] } else { '' }
+        $targetDomain = if ($fields.ContainsKey('TargetDomainName')) { $fields['TargetDomainName'] } else { '' }
+        $targetUser = if ($fields.ContainsKey('TargetUserName')) { $fields['TargetUserName'] } else { '' }
+
+        $records.Add([PSCustomObject]@{
+            EventTimeUtc  = $eventTimeUtc
+            RecordId      = $evt.RecordId
+            HostName      = $evt.MachineName
+            EventId       = $evt.Id
+            Action        = if ($eventLabels.ContainsKey($evt.Id)) { $eventLabels[$evt.Id] } else { "Event$($evt.Id)" }
+            ActorAccount  = if ($actorDomain) { "$actorDomain\$actorUser" } else { $actorUser }
+            ActorSid      = if ($fields.ContainsKey('SubjectUserSid')) { $fields['SubjectUserSid'] } else { '' }
+            TargetAccount = if ($targetDomain) { "$targetDomain\$targetUser" } else { $targetUser }
+            TargetSid     = if ($fields.ContainsKey('TargetSid')) { $fields['TargetSid'] } else { '' }
+            MemberName    = if ($fields.ContainsKey('MemberName')) { $fields['MemberName'] } else { '' }
+            MemberSid     = if ($fields.ContainsKey('MemberSid')) { $fields['MemberSid'] } else { '' }
+        })
+    }
+
+    $truncated = ($records.Count -ge $MaxEvents)
+    $status = if ($truncated) { 'COLLECTED_TRUNCATED' } elseif (-not $coversFullPeriod) { 'PARTIAL_LOG_COVERAGE' } else { 'COLLECTED' }
+    $coverageNote = if ($coversFullPeriod) { "Log retained back to $oldestDateLabel (covers full period)." } else { "Log only goes back to $oldestDateLabel (period starts $periodStartLabel)." }
+    $truncNote = if ($truncated) { " Truncated at $MaxEvents events." } else { '' }
+
+    return [PSCustomObject]@{
+        Status                  = $status
+        Reason                  = if (-not $coversFullPeriod) { "Log only retained back to $oldestDateLabel" } else { '' }
+        Detail                  = "$($records.Count) events. $coverageNote$truncNote"
+        OldestAvailableEventUtc = $oldestIso
+        CoversFullPeriod        = $coversFullPeriod
+        Truncated               = $truncated
+        Events                  = @($records | Sort-Object -Property EventTimeUtc, RecordId)
+    }
+}
