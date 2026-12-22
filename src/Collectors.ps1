@@ -476,14 +476,23 @@ function Get-EventDataMap {
 
     $map = @{}
     $xml = [xml]$Record.ToXml()
-    $eventDataNode = $xml.Event.EventData
-    if ($null -eq $eventDataNode -or $null -eq $eventDataNode.Data) { return $map }
+    $eventNode = $xml.DocumentElement
+    if ($null -eq $eventNode) { return $map }
 
-    foreach ($node in @($eventDataNode.Data)) {
-        if ($node.Attributes -and $node.Attributes['Name']) {
-            $map[$node.Attributes['Name'].Value] = [string]$node.'#text'
+    # Event ID 1102 (AuditLogCleared) stores subject fields under <UserData><LogFileCleared> instead of <EventData>.
+    foreach ($dataNode in $eventNode.SelectNodes("./*[local-name()='EventData']/*[local-name()='Data']")) {
+        $nameAttr = $dataNode.Attributes['Name']
+        if ($null -ne $nameAttr) {
+            $map[$nameAttr.Value] = $dataNode.InnerText
         }
     }
+
+    foreach ($userField in $eventNode.SelectNodes("./*[local-name()='UserData']/*/*")) {
+        if (-not $map.ContainsKey($userField.LocalName)) {
+            $map[$userField.LocalName] = $userField.InnerText
+        }
+    }
+
     return $map
 }
 
