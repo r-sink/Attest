@@ -6,9 +6,8 @@ param(
     [string]$OutputRoot,
 
     [ValidatePattern('^[A-Za-z0-9._-]+$')]
-    [string]$EngagementRef = 'ITGC-ADHOC',
+    [string]$EngagementRef = 'REVIEW-2026',
 
-    [ValidateSet('AD_ACCESS', 'LOCAL_HOST', 'SECURITY_EVENTS')]
     [string[]]$Controls = @('AD_ACCESS', 'LOCAL_HOST', 'SECURITY_EVENTS'),
 
     [DateTimeOffset]$PeriodStartUtc = [DateTimeOffset]::UtcNow.AddDays(-90),
@@ -22,11 +21,71 @@ param(
     [string[]]$AdditionalPrivilegedGroups = @(),
 
     [ValidateRange(1, 500000)]
-    [int]$MaxSecurityEvents = 25000
+    [int]$MaxSecurityEvents = 25000,
+
+    [switch]$SummaryOnly
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# Escape 32-bit WOW64 redirection (Intune/RMM default) so auditpol and System32 resolve natively.
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    $ps64 = Join-Path $env:WINDIR 'Sysnative\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path -LiteralPath $ps64 -PathType Leaf) {
+        $cliArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
+        foreach ($kvp in $PSBoundParameters.GetEnumerator()) {
+            $val = $kvp.Value
+            if ($val -is [switch]) {
+                if ($val.IsPresent) { $cliArgs += "-$($kvp.Key)" }
+            }
+            elseif ($val -is [DateTimeOffset]) {
+                $cliArgs += "-$($kvp.Key)", $val.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+            }
+            elseif ($val -is [array]) {
+                if ($val.Length -gt 0) { $cliArgs += "-$($kvp.Key)", ($val -join ',') }
+            }
+            else {
+                $cliArgs += "-$($kvp.Key)", [string]$val
+            }
+        }
+        & $ps64 @cliArgs
+        exit $LASTEXITCODE
+    }
+}
+
+trap {
+    if (-not $SummaryOnly) { break }
+    $msg = ($_.Exception.Message -replace "[\r\n]+", ' ').Trim()
+    if ($msg.Length -gt 750) { $msg = $msg.Substring(0, 747) + '...' }
+    [ordered]@{
+        verdict  = 'ERROR'
+        exitCode = 3
+        host     = $env:COMPUTERNAME
+        error    = $msg
+    } | ConvertTo-Json -Compress
+    exit 3
+}
+
+if ($SummaryOnly) {
+    $ProgressPreference = 'SilentlyContinue'
+}
+
+# Split comma-joined values so -File relaunches and RMM command lines work with array params.
+$allowedControls = @('AD_ACCESS', 'LOCAL_HOST', 'SECURITY_EVENTS')
+$Controls = @($Controls | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToUpperInvariant() } | Where-Object { $_ } | Select-Object -Unique)
+if ($Controls.Count -eq 0) {
+    throw 'At least one control must be specified.'
+}
+foreach ($ctrl in $Controls) {
+    if ($ctrl -notin $allowedControls) {
+        throw "Invalid control '$ctrl'. Allowed values: $($allowedControls -join ', ')."
+    }
+}
+
+if ($AdditionalPrivilegedGroups.Count -gt 0) {
+    $AdditionalPrivilegedGroups = @($AdditionalPrivilegedGroups | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+}
 
 if ($PeriodEndUtc -le $PeriodStartUtc) {
     throw "PeriodEndUtc ($($PeriodEndUtc.ToString('yyyy-MM-dd'))) must be later than PeriodStartUtc ($($PeriodStartUtc.ToString('yyyy-MM-dd')))."
@@ -68,8 +127,8 @@ $periodStartStr = $PeriodStartUtc.ToUniversalTime().ToString('yyyy-MM-dd', [Syst
 $periodEndStr = $PeriodEndUtc.ToUniversalTime().ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
 
 [void](Write-AuditTrailEntry -Session $session -EventType 'SESSION_START' -Status 'OK' `
-    -Detail ("Bundle={0}; Engagement={1}; Elevated={2}; Period={3} to {4}" -f `
-        $bundleId, $EngagementRef, $isElevated, $periodStartStr, $periodEndStr))
+    -Detail ("Bundle={0}; Engagement={1}; Elevated={2}; Arch64={3}; Period={4} to {5}" -f `
+        $bundleId, $EngagementRef, $isElevated, [Environment]::Is64BitProcess, $periodStartStr, $periodEndStr))
 
 $manifestArtifacts = [System.Collections.Generic.List[object]]::new()
 $controlStatuses = [ordered]@{}
@@ -228,6 +287,7 @@ $manifest = [ordered]@{
     collector_host         = $session.HostName
     collector_user         = $session.Operator
     collector_elevated     = $isElevated
+    collector_arch64       = [Environment]::Is64BitProcess
     ps_version             = $PSVersionTable.PSVersion.ToString()
     script_sha256          = $scriptHashes
     controls               = $controlStatuses
@@ -259,6 +319,47 @@ $sumsLines = foreach ($entry in ($sumEntries | Sort-Object -Property Path)) {
 $sumsPath = Join-Path -Path $bundleRoot -ChildPath 'SHA256SUMS.txt'
 Write-Utf8NoBom -LiteralPath $sumsPath -Content (($sumsLines -join "`n") + "`n")
 $sumsSha256 = Get-Sha256HexFromFile -LiteralPath $sumsPath
+
+if ($SummaryOnly) {
+    $counts = @{ High = 0; Medium = 0; Low = 0 }
+    $findings = @(Get-BundleExceptions -BundlePath $bundleRoot)
+    foreach ($f in $findings) { $counts[$f.Severity]++ }
+
+    $gaps = @(foreach ($k in $controlStatuses.Keys) {
+        $st = [string]$controlStatuses[$k]['status']
+        if ($st -notin @('COLLECTED', 'NO_EVENTS_IN_WINDOW')) { "${k}:${st}" }
+    })
+
+    $partial = ($gaps.Count -gt 0)
+    $exitCode = if ($partial) { 2 } elseif ($findings.Count -gt 0) { 1 } else { 0 }
+    $verdict = if ($partial) { 'PARTIAL' } elseif ($findings.Count -gt 0) { 'FINDINGS' } else { 'PASS' }
+
+    $summary = [ordered]@{
+        verdict        = $verdict
+        exitCode       = $exitCode
+        findings       = [ordered]@{ high = $counts.High; medium = $counts.Medium; low = $counts.Low; total = $findings.Count }
+        gaps           = $gaps
+        partial        = $partial
+        host           = $session.HostName
+        manifestSha256 = $manifestSha256
+        bundlePath     = $bundleRoot
+    }
+
+    # Keep stdout strictly under 1,000 chars for N-able/Intune/ConfigMgr output caps.
+    $line = $summary | ConvertTo-Json -Compress -Depth 4
+    if ($line.Length -gt 999) {
+        $summary.manifestSha256 = $manifestSha256.Substring(0, 16)
+        $line = $summary | ConvertTo-Json -Compress -Depth 4
+    }
+    if ($line.Length -gt 999) {
+        $trim = $line.Length - 999 + 3
+        $summary.bundlePath = if ($bundleRoot.Length -gt $trim) { '...' + $bundleRoot.Substring($trim) } else { $bundleId }
+        $line = $summary | ConvertTo-Json -Compress -Depth 4
+    }
+
+    Write-Output $line
+    exit $exitCode
+}
 
 return [PSCustomObject]@{
     BundleId       = $bundleId
