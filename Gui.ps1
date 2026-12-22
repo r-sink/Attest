@@ -47,9 +47,9 @@ $script:Themes = @{
         BrushTextMuted        = '#666666'
         BrushTextHint         = '#999999'
         BrushHeading          = '#1A1A1A'
-        BrushAccent           = '#C93B3B'
-        BrushAccentHover      = '#B02E2E'
-        BrushAccentBorder     = '#9E2727'
+        BrushAccent           = '#262626'
+        BrushAccentHover      = '#3A3A3A'
+        BrushAccentBorder     = '#1A1A1A'
         BrushAccentText       = '#FFFFFF'
         BrushButtonBg         = '#F5F5F5'
         BrushButtonHoverBg    = '#E8E8E8'
@@ -257,10 +257,10 @@ function New-AppWindowIcon {
         <SolidColorBrush x:Key="BrushTextMuted" Color="#56615E"/>
         <SolidColorBrush x:Key="BrushTextHint" Color="#828C88"/>
         <SolidColorBrush x:Key="BrushHeading" Color="#3E6E5E"/>
-        <SolidColorBrush x:Key="BrushAccent" Color="#C94458"/>
-        <SolidColorBrush x:Key="BrushAccentHover" Color="#B3394C"/>
-        <SolidColorBrush x:Key="BrushAccentBorder" Color="#A83547"/>
-        <SolidColorBrush x:Key="BrushAccentText" Color="#FAF8F5"/>
+        <SolidColorBrush x:Key="BrushAccent" Color="#262626"/>
+        <SolidColorBrush x:Key="BrushAccentHover" Color="#3A3A3A"/>
+        <SolidColorBrush x:Key="BrushAccentBorder" Color="#1A1A1A"/>
+        <SolidColorBrush x:Key="BrushAccentText" Color="#FFFFFF"/>
         <SolidColorBrush x:Key="BrushButtonBg" Color="#F2F2EE"/>
         <SolidColorBrush x:Key="BrushButtonHoverBg" Color="#E5E7E3"/>
         <SolidColorBrush x:Key="BrushButtonDisabledBg" Color="#ECECE8"/>
