@@ -28,6 +28,14 @@ Each run writes a new timestamped folder with:
 
 The **Review** tab flags weak password settings, dormant accounts, and unexpected admins against a customizable baseline; it also allows you to edit/save finding notes to CSV, upload a terminated-users CSV against collected accounts, and exports an admin access list with blank review columns. The `.pq` files in `powerquery/` load the same bundle into Excel or Power BI.
 
+For Intune, ConfigMgr, RMMs, or scheduled jobs, use `-SummaryOnly` to print a single JSON line (capped under 1,000 characters):
+
+```powershell
+.\Attest.ps1 -OutputRoot '.\output' -SummaryOnly
+```
+
+Exit codes: `0` pass, `1` findings, `2` partial/skipped sources, `3` error. If launched from 32-bit PowerShell, `Attest.ps1` automatically relaunches itself in 64-bit via `Sysnative`.
+
 ## Tests
 
 ```powershell
@@ -38,6 +46,7 @@ Invoke-Pester -Path .\tests
 
 Because Attest is an unsigned PowerShell script that enumerates local and Active Directory accounts, queries the Security event log, and runs `auditpol`, it can look similar to reconnaissance scripts and may trigger AMSI or behavioral alerts in some AV/EDR tools.
   
+
 ## Limitations
 
 - Tested locally on Windows 11 (PowerShell 5.1), Pester, and using a Windows 2022 Server VM provisioned with [AutomatedLab](https://github.com/AutomatedLab/AutomatedLab); the directory LDAP collector has NOT been tested against a live multi-domain forest yet.
