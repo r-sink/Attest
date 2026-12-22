@@ -13,11 +13,30 @@ param(
 
     [string]$ReportPath,
 
-    [switch]$SetExitCode
+    [switch]$SetExitCode,
+
+    [switch]$SummaryOnly
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+trap {
+    if (-not $SummaryOnly) { break }
+    $msg = ($_.Exception.Message -replace "[\r\n]+", ' ').Trim()
+    if ($msg.Length -gt 750) { $msg = $msg.Substring(0, 747) + '...' }
+    [ordered]@{
+        verdict    = 'ERROR'
+        exitCode   = 2
+        bundlePath = $BundlePath
+        error      = $msg
+    } | ConvertTo-Json -Compress
+    exit 2
+}
+
+if ($SummaryOnly) {
+    $ProgressPreference = 'SilentlyContinue'
+}
 
 $corePath = Join-Path -Path $PSScriptRoot -ChildPath 'src\Core.psm1'
 Import-Module -Name $corePath -Force
@@ -350,6 +369,40 @@ $report = [ordered]@{
 if ($ReportPath) {
     $reportJson = ($report | ConvertTo-Json -Depth 6) -replace "`r`n", "`n"
     Write-Utf8NoBom -LiteralPath $ReportPath -Content ($reportJson + "`n")
+}
+
+if ($SummaryOnly) {
+    $exitCode = if ($isIntact) { 0 } else { 1 }
+    $categories = @($findings | Select-Object -ExpandProperty Category -Unique)
+    $summary = [ordered]@{
+        verdict        = if ($isIntact) { 'VERIFIED' } else { 'FAILED' }
+        exitCode       = $exitCode
+        findingCount   = $findings.Count
+        categories     = $categories
+        artifactCount  = $fileChecks.Count
+        chainEntries   = $chainEntriesVerified
+        manifestSha256 = $manifestSha256
+        bundlePath     = $bundleRoot
+    }
+
+    # Keep stdout under 1,000 chars so RMM/CI output caps don't truncate the JSON.
+    $line = $summary | ConvertTo-Json -Compress -Depth 4
+    if ($line.Length -gt 999 -and $manifestSha256.Length -gt 16) {
+        $summary.manifestSha256 = $manifestSha256.Substring(0, 16)
+        $line = $summary | ConvertTo-Json -Compress -Depth 4
+    }
+    if ($line.Length -gt 999 -and $categories.Count -gt 3) {
+        $summary.categories = @($categories | Select-Object -First 3)
+        $line = $summary | ConvertTo-Json -Compress -Depth 4
+    }
+    if ($line.Length -gt 999) {
+        $trim = $line.Length - 999 + 3
+        $summary.bundlePath = if ($bundleRoot.Length -gt $trim) { '...' + $bundleRoot.Substring($trim) } else { [System.IO.Path]::GetFileName($bundleRoot) }
+        $line = $summary | ConvertTo-Json -Compress -Depth 4
+    }
+
+    Write-Output $line
+    exit $exitCode
 }
 
 $resultObj = [PSCustomObject]$report

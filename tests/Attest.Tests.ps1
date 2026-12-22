@@ -265,6 +265,23 @@ Describe 'Scope Accuracy, Findings, and UAR Export' {
         { & $script:CollectScript -OutputRoot $script:ReviewSandbox -Controls 'LOCAL_HOST' -DaysBack 7 -PeriodStartUtc ([DateTimeOffset]::UtcNow.AddDays(-14)) } | Should -Throw '*either -DaysBack or -PeriodStartUtc*'
     }
 
+    It 'emits a compact single-line JSON summary from Verify.ps1 -SummaryOnly' {
+        $ps64 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $okLines = @(& $ps64 -NoProfile -ExecutionPolicy Bypass -File $script:VerifyScript -BundlePath $script:ReviewCol.BundlePath -ExpectedManifestSha256 $script:ReviewCol.ManifestSha256 -SummaryOnly)
+        $LASTEXITCODE | Should -Be 0
+        $okLines.Count | Should -Be 1
+        $okLines[0].Length | Should -BeLessOrEqual 999
+        $okObj = $okLines[0] | ConvertFrom-Json
+        $okObj.verdict | Should -Be 'VERIFIED'
+        $okObj.findingCount | Should -Be 0
+
+        $badLines = @(& $ps64 -NoProfile -ExecutionPolicy Bypass -File $script:VerifyScript -BundlePath $script:ReviewCol.BundlePath -ExpectedManifestSha256 ('0' * 64) -SummaryOnly)
+        $LASTEXITCODE | Should -Be 1
+        $badLines.Count | Should -Be 1
+        $badObj = $badLines[0] | ConvertFrom-Json
+        $badObj.verdict | Should -Be 'FAILED'
+        $badObj.categories | Should -Contain 'ROOT_ANCHOR_MISMATCH'
+    }
 
     It 'relaunches automatically in 64-bit PowerShell when invoked from 32-bit SysWOW64' {
         $ps32 = Join-Path $env:WINDIR 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
