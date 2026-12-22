@@ -1,5 +1,4 @@
-// ITGC CM-02 / AC-05: Period-of-Reliance Privileged Access & Account Change Log Review
-// Highlights Event ID 1102 (audit log cleared), privileged group additions, and self-elevation attempts.
+// Security log review: flags Event ID 1102 (log cleared), privileged group changes, and self-adds.
 let
     BundlePath = pBundlePath,
     HighRiskGroupTokens = {

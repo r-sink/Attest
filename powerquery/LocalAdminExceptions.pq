@@ -1,8 +1,7 @@
-// ITGC AC-04: Local Administrators Baseline Exception Review
-// Evaluates local-administrators.csv against approved RID/principal baselines and flags orphaned SIDs.
+// Local Administrators membership check against an approved baseline list.
 let
     BundlePath = pBundlePath,
-    // Approved principal patterns (case-insensitive substring match against PrincipalName)
+    // Substring match (case-insensitive) against PrincipalName
     ApprovedPrincipalNames = {
         "Domain Admins",
         "Workstation-Admins"

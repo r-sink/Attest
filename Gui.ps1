@@ -29,7 +29,6 @@ $principal = [System.Security.Principal.WindowsPrincipal]::new($identity)
 $isElevated = $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 $operatorName = if ($env:USERDOMAIN) { "$($env:USERDOMAIN)\$($env:USERNAME)" } else { $env:USERNAME }
 
-# Plain (generic white + red primary buttons), Graphite (Obsidian Cupertino dark + orange), Sage (Typomagical light).
 $script:ThemeOrder = @('Plain', 'Graphite', 'Sage')
 $script:Themes = @{
     Plain = @{

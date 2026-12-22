@@ -1,10 +1,9 @@
-// ITGC AC-03: Terminated User List vs. Active Directory User Reconciliation
-// Performs a waterfall match (EmployeeId -> Email/UPN) without collapsing secondary/admin AD accounts per person.
+// Reconciles a terminated-users CSV against ad-users.csv (EmployeeId first, then email/UPN).
 let
     BundlePath = pBundlePath,
     TerminationsCsvPath = pTerminationsCsvPath,
     RevocationSlaHours = 24,
-    // AD lastLogonTimestamp lags up to 14 days via replication; buffer prevents false post-term logon flags.
+    // AD lastLogonTimestamp lags up to 14 days; buffer avoids false post-termination flags.
     ReplicationSkewBufferDays = 14,
 
     NormalizedRoot = Text.TrimEnd(Text.Replace(BundlePath, "/", "\"), "\") & "\",
@@ -57,7 +56,7 @@ let
         )
     ),
 
-    // Match on EmployeeId first so secondary/admin accounts sharing an EmployeeId are preserved.
+    // Match EmployeeId first so secondary/admin accounts sharing an ID aren't dropped.
     TermWithEmp = Table.SelectRows(TermClean, each [_TermEmpKey] <> null),
     AdWithEmp = Table.SelectRows(AdClean, each [_AdEmpKey] <> null),
     EmpMatchesRaw = Table.NestedJoin(TermWithEmp, {"_TermEmpKey"}, AdWithEmp, {"_AdEmpKey"}, "AdMatch", JoinKind.Inner),

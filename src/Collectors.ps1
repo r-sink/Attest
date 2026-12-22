@@ -152,7 +152,7 @@ function Get-AdAccountEvidence {
                     WhenCreatedUtc        = if ($whenCreated -is [DateTime]) { $whenCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) } else { $null }
                     WhenChangedUtc        = if ($whenChanged -is [DateTime]) { $whenChanged.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) } else { $null }
                     PasswordLastSetUtc    = ConvertFrom-AdFileTime -FileTime (Get-LdapScalar -Properties $props -AttributeName 'pwdlastset')
-                    # lastLogonTimestamp replicates every 9-14 days; suitable for inactivity testing, not exact login forensics.
+                    # lastLogonTimestamp lags 9-14 days by design; fine for dormant checks, not exact login times.
                     LastLogonTimestampUtc = if ($null -ne $lastLogonIso) { $lastLogonIso } else { 'unavailable' }
                     AccountExpiresUtc     = ConvertFrom-AdFileTime -FileTime (Get-LdapScalar -Properties $props -AttributeName 'accountexpires')
                     DistinguishedName     = [string](Get-LdapScalar -Properties $props -AttributeName 'distinguishedname')

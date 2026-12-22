@@ -1,5 +1,5 @@
-// Checks bundle completeness in Excel / Power BI against manifest.json and audit-trail.jsonl.
-// Pair with Verify.ps1 (-ReportPath) to bring cryptographic SHA-256 results into the workbook.
+// Checks bundle completeness against manifest.json and audit-trail.jsonl.
+// Pass Verify.ps1's -ReportPath JSON as the second argument to include SHA-256 results.
 (
     BundlePath as text,
     optional VerificationReportPath as nullable text

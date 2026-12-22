@@ -29,7 +29,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# Escape 32-bit WOW64 redirection (Intune/RMM default) so auditpol and System32 resolve natively.
+# Relaunch in 64-bit if started from 32-bit PS (SysWOW64 breaks auditpol and System32 paths).
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
     $ps64 = Join-Path $env:WINDIR 'Sysnative\WindowsPowerShell\v1.0\powershell.exe'
     if (Test-Path -LiteralPath $ps64 -PathType Leaf) {
@@ -71,7 +71,7 @@ if ($SummaryOnly) {
     $ProgressPreference = 'SilentlyContinue'
 }
 
-# Split comma-joined values so -File relaunches and RMM command lines work with array params.
+# Split comma-joined values so -File relaunches and RMM args work with array params.
 $allowedControls = @('AD_ACCESS', 'LOCAL_HOST', 'SECURITY_EVENTS')
 $Controls = @($Controls | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToUpperInvariant() } | Where-Object { $_ } | Select-Object -Unique)
 if ($Controls.Count -eq 0) {
@@ -116,7 +116,7 @@ $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [System.Security.Principal.WindowsPrincipal]::new($identity)
 $isElevated = $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 
-# Hash the collection scripts themselves so reviewers can verify which version produced the bundle.
+# Record hashes of the scripts that produced this bundle.
 $scriptHashes = [ordered]@{}
 foreach ($sf in @($PSCommandPath, $corePath, $collectorsPath)) {
     $relScript = Get-RelativeBundlePath -BundleRoot $kitRoot -FullPath $sf
@@ -345,7 +345,7 @@ if ($SummaryOnly) {
         bundlePath     = $bundleRoot
     }
 
-    # Keep stdout strictly under 1,000 chars for N-able/Intune/ConfigMgr output caps.
+    # Keep stdout under 1,000 chars so RMM/Intune output caps don't truncate the JSON.
     $line = $summary | ConvertTo-Json -Compress -Depth 4
     if ($line.Length -gt 999) {
         $summary.manifestSha256 = $manifestSha256.Substring(0, 16)

@@ -1,7 +1,7 @@
-// ITGC AC-01 / AC-02: Active Directory Account & Privileged Access Exception Testing
-// Evaluates aging against manifest.json collected_at_utc_end (point-in-time reproducibility).
+// AD user and privileged group exception checks.
+// Uses collected_at_utc_end from manifest.json so aging stays consistent if reopened later.
 let
-    // Bind these to workbook parameters in Excel / Power BI
+    // Bind pBundlePath to a workbook parameter in Excel / Power BI
     BundlePath = pBundlePath,
     InactivityThresholdDays = 90,
     NewAccountGraceDays = 14,
@@ -81,7 +81,7 @@ let
                 daysSincePwdSet = if r[PasswordLastSetUtc] = null then null else Duration.TotalDays(AsOfUtc - r[PasswordLastSetUtc]),
                 isPrivileged = r[PrivilegedGroupCount] <> null and r[PrivilegedGroupCount] > 0,
 
-                // Flag dormant accounts: either lastLogonTimestamp exceeds threshold, or never logged in past new-hire grace period.
+                // Dormant if past the logon window, or never logged in after the new-account grace period.
                 isDormant = enabled and (
                     (daysSinceLogon <> null and daysSinceLogon > InactivityThresholdDays) or
                     (daysSinceLogon = null and daysSinceCreated <> null and daysSinceCreated > NewAccountGraceDays)
