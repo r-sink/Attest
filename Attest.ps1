@@ -14,6 +14,9 @@ param(
 
     [DateTimeOffset]$PeriodEndUtc = [DateTimeOffset]::UtcNow,
 
+    [ValidateRange(1, 3650)]
+    [int]$DaysBack,
+
     [string]$DomainName = '',
 
     [string]$SearchBaseDn = '',
@@ -85,6 +88,13 @@ foreach ($ctrl in $Controls) {
 
 if ($AdditionalPrivilegedGroups.Count -gt 0) {
     $AdditionalPrivilegedGroups = @($AdditionalPrivilegedGroups | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+}
+
+if ($PSBoundParameters.ContainsKey('DaysBack')) {
+    if ($PSBoundParameters.ContainsKey('PeriodStartUtc')) {
+        throw 'Specify either -DaysBack or -PeriodStartUtc, not both.'
+    }
+    $PeriodStartUtc = $PeriodEndUtc.AddDays(-$DaysBack)
 }
 
 if ($PeriodEndUtc -le $PeriodStartUtc) {

@@ -247,7 +247,7 @@ Describe 'Scope Accuracy, Findings, and UAR Export' {
 
     It 'emits a single-line JSON summary under 1,000 chars with matching exit code for -SummaryOnly' {
         $ps64 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $outLines = @(& $ps64 -NoProfile -ExecutionPolicy Bypass -File $script:CollectScript -OutputRoot $script:ReviewSandbox -EngagementRef 'SUM64' -Controls 'LOCAL_HOST' -SummaryOnly)
+        $outLines = @(& $ps64 -NoProfile -ExecutionPolicy Bypass -File $script:CollectScript -OutputRoot $script:ReviewSandbox -EngagementRef 'SUM64' -Controls 'LOCAL_HOST' -DaysBack 14 -SummaryOnly)
         $rc = $LASTEXITCODE
         $outLines.Count | Should -Be 1
         $outLines[0].Length | Should -BeLessOrEqual 999
@@ -255,7 +255,16 @@ Describe 'Scope Accuracy, Findings, and UAR Export' {
         $parsed.exitCode | Should -Be $rc
         $parsed.host | Should -Be $env:COMPUTERNAME
         (Test-Path -LiteralPath $parsed.bundlePath -PathType Container) | Should -Be $true
+
+        $manifest = Get-Content (Join-Path $parsed.bundlePath 'manifest.json') -Raw | ConvertFrom-Json
+        $spanDays = ([DateTimeOffset]::Parse($manifest.period_end_utc) - [DateTimeOffset]::Parse($manifest.period_start_utc)).TotalDays
+        [Math]::Round($spanDays) | Should -Be 14
     }
+
+    It 'rejects combining -DaysBack with -PeriodStartUtc' {
+        { & $script:CollectScript -OutputRoot $script:ReviewSandbox -Controls 'LOCAL_HOST' -DaysBack 7 -PeriodStartUtc ([DateTimeOffset]::UtcNow.AddDays(-14)) } | Should -Throw '*either -DaysBack or -PeriodStartUtc*'
+    }
+
 
     It 'relaunches automatically in 64-bit PowerShell when invoked from 32-bit SysWOW64' {
         $ps32 = Join-Path $env:WINDIR 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
