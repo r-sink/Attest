@@ -17,7 +17,7 @@ $bundle = .\Attest.ps1 -OutputRoot 'C:\AuditEvidence' -EngagementRef 'REVIEW-202
 .\Verify.ps1 -BundlePath $bundle.BundlePath -ExpectedManifestSha256 $bundle.ManifestSha256
 ```
 
-PowerShell needs to be run as Administrator to check Windows audit policy (`auditpol`) or the Security event log. Without elevation, both are skipped and marked `NOT_COLLECTED` in `manifest.json`
+PowerShell needs to be run as Administrator to check Windows audit policy (`auditpol`) or the Security event log. Without elevation, both are skipped and marked `NOT_COLLECTED` in `manifest.json`.
 
 ## What's in a bundle
 
@@ -28,13 +28,14 @@ Each run writes a new timestamped folder with:
 
 The **Review** tab flags weak password settings, dormant accounts, and unexpected admins against a customizable baseline; it also allows you to edit/save finding notes to CSV, upload a terminated-users CSV against collected accounts, and exports an admin access list with blank review columns. The `.pq` files in `powerquery/` load the same bundle into Excel or Power BI.
 
-For Intune, ConfigMgr, RMMs, or scheduled jobs, use `-SummaryOnly` to print a single JSON line (capped under 1,000 characters):
+For Intune, ConfigMgr, RMMs, or scheduled jobs, use `-SummaryOnly` to print a single JSON line (capped under 1,000 characters), and `-DaysBack` as shorthand for the lookback window:
 
 ```powershell
-.\Attest.ps1 -OutputRoot '.\output' -SummaryOnly
+.\Attest.ps1 -OutputRoot '.\output' -DaysBack 30 -SummaryOnly
+.\Verify.ps1 -BundlePath '.\output\REVIEW-2026_...' -SummaryOnly
 ```
 
-Exit codes: `0` pass, `1` findings, `2` partial/skipped sources, `3` error. If launched from 32-bit PowerShell, `Attest.ps1` automatically relaunches itself in 64-bit via `Sysnative`.
+`Attest.ps1` exit codes: `0` pass, `1` findings, `2` partial/skipped sources, `3` error (`Verify.ps1`: `0` verified, `1` failed, `2` error). If launched from 32-bit PowerShell, `Attest.ps1` automatically relaunches itself in 64-bit via `Sysnative`.
 
 ## Tests
 
