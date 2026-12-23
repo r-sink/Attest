@@ -286,6 +286,28 @@ Describe 'Scope Accuracy, Findings, and UAR Export' {
         $unexpectedAdmins | Should -Not -Contain 'CORP\Workstation-Admins'
     }
 
+    It 'handles workgroup bundles where ad-users.csv is missing or header-only under strict mode' {
+        $depSample = Join-Path $script:RepoRoot 'samples\terminations.sample.csv'
+
+        # Case 1: ad-users.csv completely missing (LOCAL_HOST-only collection)
+        $wgResults = @(Test-TerminatedUsers -BundlePath $script:ReviewCol.BundlePath -TerminationCsvPath $depSample)
+        $wgResults.Count | Should -Be 4
+        @($wgResults | Where-Object { $_.Result -eq 'No match found' }).Count | Should -Be 4
+
+        # Case 2: ad-users.csv present with header row only (0 data rows, typical workgroup full run)
+        $emptyAdBundle = Join-Path $script:ReviewSandbox 'empty-ad-bundle'
+        $emptyAdArt = Join-Path $emptyAdBundle 'artifacts'
+        [void][System.IO.Directory]::CreateDirectory($emptyAdArt)
+        Write-Utf8NoBom -LiteralPath (Join-Path $emptyAdBundle 'manifest.json') -Content '{"collected_at_utc_end":"2026-12-20T00:00:00Z","controls":{}}'
+        Write-Utf8NoBom -LiteralPath (Join-Path $emptyAdArt 'ad-users.csv') -Content "Domain,SamAccountName,UserPrincipalName,DisplayName,EmployeeId,Mail,Department,Title,ObjectSid,IsEnabled,PasswordNeverExpires,PasswordNotRequired,ReversibleEncryption,SmartCardRequired,TrustedForDelegation,DoesNotRequirePreAuth,UacRaw,AdminCount,HasSpn,WhenCreatedUtc,WhenChangedUtc,PasswordLastSetUtc,LastLogonTimestampUtc,AccountExpiresUtc,DistinguishedName`n"
+        Write-Utf8NoBom -LiteralPath (Join-Path $emptyAdArt 'local-users.csv') -Content "HostName,AccountName,Sid,IsEnabled,PasswordRequired,UserMayChangePwd,PasswordLastSetUtc,PasswordExpiresUtc,LastLogonUtc,AccountExpiresUtc,PrincipalSource,Description`nHOST01,test.user01,S-1-5-21-100-200-300-1001,true,true,true,2025-05-01T00:00:00Z,2027-03-01T00:00:00Z,unavailable,,Local,`n"
+
+        $emptyAdResults = @(Test-TerminatedUsers -BundlePath $emptyAdBundle -TerminationCsvPath $depSample)
+        $emptyAdResults.Count | Should -Be 4
+        ($emptyAdResults | Where-Object { $_.UserId -eq '10001' }).Result | Should -Be 'Active after termination'
+        @($emptyAdResults | Where-Object { $_.Result -eq 'No match found' }).Count | Should -Be 3
+    }
+
     It 'aligns TerminatedUsers.pq column aliases with samples/terminations.sample.csv' {
         $sampleHeader = (Get-Content -LiteralPath (Join-Path $script:RepoRoot 'samples\terminations.sample.csv') -TotalCount 1) -split ','
         $pqText = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'powerquery\TerminatedUsers.pq') -Raw

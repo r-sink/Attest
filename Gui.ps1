@@ -1212,7 +1212,7 @@ function Show-SourceDetailWindow {
     if ($ControlId -eq 'LOCAL_HOST') {
         $adminBySid = @{}
         $localAdminsPath = Join-Path -Path $artDir -ChildPath 'local-administrators.csv'
-        $adminRows = if (Test-Path -LiteralPath $localAdminsPath -PathType Leaf) { @(Import-Csv -LiteralPath $localAdminsPath) } else { @() }
+        $adminRows = @(if (Test-Path -LiteralPath $localAdminsPath -PathType Leaf) { Import-Csv -LiteralPath $localAdminsPath })
         foreach ($adm in $adminRows) {
             if ($adm.PrincipalSid) {
                 $adminBySid[$adm.PrincipalSid] = if ($adm.IsBuiltInAdmin -ieq 'true') { 'Administrators (Built-in)' } else { 'Administrators' }
@@ -1220,8 +1220,8 @@ function Show-SourceDetailWindow {
         }
 
         $localUsersPath = Join-Path -Path $artDir -ChildPath 'local-users.csv'
-        $userRows = if (Test-Path -LiteralPath $localUsersPath -PathType Leaf) {
-            @(Import-Csv -LiteralPath $localUsersPath | ForEach-Object {
+        $userRows = @(if (Test-Path -LiteralPath $localUsersPath -PathType Leaf) {
+            Import-Csv -LiteralPath $localUsersPath | ForEach-Object {
                 $perm = if ($_.Sid -and $adminBySid.ContainsKey($_.Sid)) { $adminBySid[$_.Sid] } else { 'Standard user' }
                 [PSCustomObject]@{
                     AccountName      = $_.AccountName
@@ -1232,8 +1232,8 @@ function Show-SourceDetailWindow {
                     PrincipalSource  = $_.PrincipalSource
                     Description      = $_.Description
                 }
-            })
-        } else { @() }
+            }
+        })
 
         Add-DetailTab -Header 'Users' -Rows $userRows -Columns @(
             @{ Header = 'Account';          Binding = 'AccountName';      Width = 145 }
@@ -1254,7 +1254,7 @@ function Show-SourceDetailWindow {
         )
 
         $pwdPath = Join-Path -Path $artDir -ChildPath 'local-password-policy.csv'
-        $pwdRows = if (Test-Path -LiteralPath $pwdPath -PathType Leaf) { @(Import-Csv -LiteralPath $pwdPath) } else { @() }
+        $pwdRows = @(if (Test-Path -LiteralPath $pwdPath -PathType Leaf) { Import-Csv -LiteralPath $pwdPath })
         Add-DetailTab -Header 'Password Policy' -Rows $pwdRows -Columns @(
             @{ Header = 'Host';            Binding = 'HostName';                  Width = 135 }
             @{ Header = 'Min len';         Binding = 'MinPasswordLength';         Width = 65 }
@@ -1266,7 +1266,7 @@ function Show-SourceDetailWindow {
         )
 
         $apPath = Join-Path -Path $artDir -ChildPath 'local-audit-policy.csv'
-        $apRows = if (Test-Path -LiteralPath $apPath -PathType Leaf) { @(Import-Csv -LiteralPath $apPath) } else { @() }
+        $apRows = @(if (Test-Path -LiteralPath $apPath -PathType Leaf) { Import-Csv -LiteralPath $apPath })
         Add-DetailTab -Header 'Audit Policy' -Rows $apRows -Columns @(
             @{ Header = 'Subcategory'; Binding = 'Subcategory';      Width = 280 }
             @{ Header = 'Inclusion';   Binding = 'InclusionSetting'; Width = 175 }
@@ -1275,7 +1275,7 @@ function Show-SourceDetailWindow {
     }
     elseif ($ControlId -eq 'AD_ACCESS') {
         $privPath = Join-Path -Path $artDir -ChildPath 'ad-privileged-members.csv'
-        $privRows = if (Test-Path -LiteralPath $privPath -PathType Leaf) { @(Import-Csv -LiteralPath $privPath) } else { @() }
+        $privRows = @(if (Test-Path -LiteralPath $privPath -PathType Leaf) { Import-Csv -LiteralPath $privPath })
         $groupsBySid = @{}
         foreach ($pr in $privRows) {
             if ($pr.MemberSid) {
@@ -1286,8 +1286,8 @@ function Show-SourceDetailWindow {
         }
 
         $adUsersPath = Join-Path -Path $artDir -ChildPath 'ad-users.csv'
-        $adUserRows = if (Test-Path -LiteralPath $adUsersPath -PathType Leaf) {
-            @(Import-Csv -LiteralPath $adUsersPath | ForEach-Object {
+        $adUserRows = @(if (Test-Path -LiteralPath $adUsersPath -PathType Leaf) {
+            Import-Csv -LiteralPath $adUsersPath | ForEach-Object {
                 $perms = if ($_.ObjectSid -and $groupsBySid.ContainsKey($_.ObjectSid)) { ($groupsBySid[$_.ObjectSid] -join ', ') } else { 'Standard user' }
                 [PSCustomObject]@{
                     SamAccountName        = $_.SamAccountName
@@ -1298,8 +1298,8 @@ function Show-SourceDetailWindow {
                     PasswordNeverExpires  = $_.PasswordNeverExpires
                     LastLogonTimestampUtc = $_.LastLogonTimestampUtc
                 }
-            })
-        } else { @() }
+            }
+        })
 
         Add-DetailTab -Header 'Users' -Rows $adUserRows -Columns @(
             @{ Header = 'Account';          Binding = 'SamAccountName';        Width = 130 }
@@ -1322,7 +1322,7 @@ function Show-SourceDetailWindow {
         )
 
         $adPolPath = Join-Path -Path $artDir -ChildPath 'ad-password-policy.csv'
-        $adPolRows = if (Test-Path -LiteralPath $adPolPath -PathType Leaf) { @(Import-Csv -LiteralPath $adPolPath) } else { @() }
+        $adPolRows = @(if (Test-Path -LiteralPath $adPolPath -PathType Leaf) { Import-Csv -LiteralPath $adPolPath })
         Add-DetailTab -Header 'Password Policies' -Rows $adPolRows -Columns @(
             @{ Header = 'Type';       Binding = 'PolicyType';           Width = 140 }
             @{ Header = 'Name';       Binding = 'PolicyName';           Width = 175 }
@@ -1335,7 +1335,7 @@ function Show-SourceDetailWindow {
     }
     elseif ($ControlId -eq 'SECURITY_EVENTS') {
         $secPath = Join-Path -Path $artDir -ChildPath 'security-change-events.csv'
-        $secRows = if (Test-Path -LiteralPath $secPath -PathType Leaf) { @(Import-Csv -LiteralPath $secPath) } else { @() }
+        $secRows = @(if (Test-Path -LiteralPath $secPath -PathType Leaf) { Import-Csv -LiteralPath $secPath })
         Add-DetailTab -Header 'Security Events' -Rows $secRows -Columns @(
             @{ Header = 'UTC time'; Binding = 'EventTimeUtc';  Width = 165 }
             @{ Header = 'Event ID'; Binding = 'EventId';       Width = 70 }

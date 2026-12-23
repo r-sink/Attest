@@ -513,9 +513,9 @@ function Get-BundleExceptions {
     }
 
     $localUsersCsv = Join-Path -Path $artDir -ChildPath 'local-users.csv'
-    $localUsersRows = if (Test-Path -LiteralPath $localUsersCsv -PathType Leaf) { @(Import-Csv -LiteralPath $localUsersCsv) } else { @() }
+    $localUsersRows = @(if (Test-Path -LiteralPath $localUsersCsv -PathType Leaf) { Import-Csv -LiteralPath $localUsersCsv })
     $adUsersCsv = Join-Path -Path $artDir -ChildPath 'ad-users.csv'
-    $adUsersRows = if (Test-Path -LiteralPath $adUsersCsv -PathType Leaf) { @(Import-Csv -LiteralPath $adUsersCsv) } else { @() }
+    $adUsersRows = @(if (Test-Path -LiteralPath $adUsersCsv -PathType Leaf) { Import-Csv -LiteralPath $adUsersCsv })
 
     # Derive machine and AD domain SID prefixes so *-500 and *-512 cannot be spoofed by another authority.
     $localDomainSidPrefix = ''
@@ -707,9 +707,9 @@ function Test-TerminatedUsers {
 
     $departedRows = @(Import-Csv -LiteralPath $TerminationCsvPath)
     $adUsersCsv = Join-Path -Path $BundlePath -ChildPath 'artifacts\ad-users.csv'
-    $adUsers = if (Test-Path -LiteralPath $adUsersCsv -PathType Leaf) { @(Import-Csv -LiteralPath $adUsersCsv) } else { @() }
+    $adUsers = @(if (Test-Path -LiteralPath $adUsersCsv -PathType Leaf) { Import-Csv -LiteralPath $adUsersCsv })
     $localUsersCsv = Join-Path -Path $BundlePath -ChildPath 'artifacts\local-users.csv'
-    $localUsers = if (Test-Path -LiteralPath $localUsersCsv -PathType Leaf) { @(Import-Csv -LiteralPath $localUsersCsv) } else { @() }
+    $localUsers = @(if (Test-Path -LiteralPath $localUsersCsv -PathType Leaf) { Import-Csv -LiteralPath $localUsersCsv })
 
     $findings = [System.Collections.Generic.List[object]]::new()
 
