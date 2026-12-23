@@ -1744,6 +1744,14 @@ $ui.BtnRemoveFinding.Add_Click({
     }
 })
 
+function Test-PathInsideBundle {
+    param([string]$TargetPath, [string]$BundleDir)
+    if ([string]::IsNullOrWhiteSpace($TargetPath) -or [string]::IsNullOrWhiteSpace($BundleDir)) { return $false }
+    $fullTarget = [System.IO.Path]::GetFullPath($TargetPath)
+    $fullBundle = [System.IO.Path]::GetFullPath($BundleDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    return $fullTarget.StartsWith($fullBundle, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
 $ui.BtnSaveFindings.Add_Click({
     [void]$ui.GridExceptions.CommitEdit([System.Windows.Controls.DataGridEditingUnit]::Cell, $true)
     [void]$ui.GridExceptions.CommitEdit([System.Windows.Controls.DataGridEditingUnit]::Row, $true)
@@ -1754,6 +1762,10 @@ $ui.BtnSaveFindings.Add_Click({
     if (Test-Path -LiteralPath $ui.TxtOutputRoot.Text -PathType Container) { $dlg.InitialDirectory = $ui.TxtOutputRoot.Text }
     try {
         if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            if (Test-PathInsideBundle -TargetPath $dlg.FileName -BundleDir $ui.TxtReviewBundlePath.Text.Trim()) {
+                [System.Windows.MessageBox]::Show('Save findings outside the evidence bundle folder so bundle verification stays intact.', 'Attest', 'OK', 'Warning') | Out-Null
+                return
+            }
             $cols = @('Severity', 'Source', 'Rule', 'Subject', 'Detail', 'Status', 'Owner', 'Notes')
             $saved = Export-DeterministicCsv -LiteralPath $dlg.FileName -Columns $cols -Rows @($script:ExceptionRows) -Overwrite
             $ui.TxtStatus.Text = "Saved $($saved.RowCount) finding(s) to $($dlg.FileName)."
@@ -1769,15 +1781,16 @@ $ui.BtnLoadFindings.Add_Click({
     $dlg.Filter = 'CSV (*.csv)|*.csv|All Files (*.*)|*.*'
     try {
         if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $imported = @(Import-Csv -LiteralPath $dlg.FileName)
             $script:ExceptionRows.Clear()
-            foreach ($row in (Import-Csv -LiteralPath $dlg.FileName)) {
+            foreach ($row in $imported) {
                 $script:ExceptionRows.Add([PSCustomObject]@{
-                    Severity = [string]$row.Severity
-                    Source   = [string]$row.Source
-                    Rule     = [string]$row.Rule
-                    Subject  = [string]$row.Subject
-                    Detail   = [string]$row.Detail
-                    Status   = if ($row.PSObject.Properties['Status']) { [string]$row.Status } else { 'Open' }
+                    Severity = if ($row.PSObject.Properties['Severity']) { [string]$row.Severity } else { '' }
+                    Source   = if ($row.PSObject.Properties['Source']) { [string]$row.Source } else { '' }
+                    Rule     = if ($row.PSObject.Properties['Rule']) { [string]$row.Rule } else { '' }
+                    Subject  = if ($row.PSObject.Properties['Subject']) { [string]$row.Subject } else { '' }
+                    Detail   = if ($row.PSObject.Properties['Detail']) { [string]$row.Detail } else { '' }
+                    Status   = if ($row.PSObject.Properties['Status'] -and -not [string]::IsNullOrWhiteSpace([string]$row.Status)) { [string]$row.Status } else { 'Open' }
                     Owner    = if ($row.PSObject.Properties['Owner']) { [string]$row.Owner } else { '' }
                     Notes    = if ($row.PSObject.Properties['Notes']) { [string]$row.Notes } else { '' }
                 })
@@ -1805,6 +1818,10 @@ $ui.BtnExportUar.Add_Click({
     if (Test-Path -LiteralPath $ui.TxtOutputRoot.Text -PathType Container) { $dlg.InitialDirectory = $ui.TxtOutputRoot.Text }
     try {
         if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            if (Test-PathInsideBundle -TargetPath $dlg.FileName -BundleDir $bPath) {
+                [System.Windows.MessageBox]::Show('Save the access list outside the evidence bundle folder so bundle verification stays intact.', 'Attest', 'OK', 'Warning') | Out-Null
+                return
+            }
             $exported = Export-UserAccessReview -BundlePath $bPath -OutputCsvPath $dlg.FileName
             $ui.TxtStatus.Text = "Exported $($exported.RowCount) privileged accounts to $($dlg.FileName)."
         }
@@ -1901,6 +1918,10 @@ $ui.BtnSaveVerifyFindings.Add_Click({
     if (Test-Path -LiteralPath $ui.TxtOutputRoot.Text -PathType Container) { $dlg.InitialDirectory = $ui.TxtOutputRoot.Text }
     try {
         if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            if (Test-PathInsideBundle -TargetPath $dlg.FileName -BundleDir $ui.TxtVerifyBundlePath.Text.Trim()) {
+                [System.Windows.MessageBox]::Show('Save verification notes outside the evidence bundle folder so bundle verification stays intact.', 'Attest', 'OK', 'Warning') | Out-Null
+                return
+            }
             $saved = Export-DeterministicCsv -LiteralPath $dlg.FileName -Columns @('Category', 'Path', 'Notes') -Rows @($script:VerifyFindingRows) -Overwrite
             $ui.TxtStatus.Text = "Saved $($saved.RowCount) verification finding(s) to $($dlg.FileName)."
         }
