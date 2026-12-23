@@ -462,7 +462,7 @@ function Get-BundleExceptions {
         [int]$MinPasswordLength = 12,
         [int]$MaxPasswordAgeDays = 90,
         [int]$InactivityDays = 90,
-        [string[]]$AllowedLocalAdmins = @('Administrator', 'Domain Admins')
+        [string[]]$AllowedLocalAdmins = @('*-500', '*-512')
     )
 
     $manifestPath = Join-Path -Path $BundlePath -ChildPath 'manifest.json'
@@ -512,6 +512,26 @@ function Get-BundleExceptions {
         }
     }
 
+    $localUsersCsv = Join-Path -Path $artDir -ChildPath 'local-users.csv'
+    $localUsersRows = if (Test-Path -LiteralPath $localUsersCsv -PathType Leaf) { @(Import-Csv -LiteralPath $localUsersCsv) } else { @() }
+    $adUsersCsv = Join-Path -Path $artDir -ChildPath 'ad-users.csv'
+    $adUsersRows = if (Test-Path -LiteralPath $adUsersCsv -PathType Leaf) { @(Import-Csv -LiteralPath $adUsersCsv) } else { @() }
+
+    # Derive machine and AD domain SID prefixes so *-500 and *-512 cannot be spoofed by another authority.
+    $localDomainSidPrefix = ''
+    foreach ($lu in $localUsersRows) {
+        if ($lu.Sid -match '^(S-1-5-21-\d+-\d+-\d+-)\d+$') {
+            $localDomainSidPrefix = $Matches[1]
+            break
+        }
+    }
+    $adDomainSidPrefixes = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($au in $adUsersRows) {
+        if ($au.ObjectSid -match '^(S-1-5-21-\d+-\d+-\d+-)\d+$') {
+            [void]$adDomainSidPrefixes.Add($Matches[1])
+        }
+    }
+
     $localAdminsCsv = Join-Path -Path $artDir -ChildPath 'local-administrators.csv'
     if (Test-Path -LiteralPath $localAdminsCsv -PathType Leaf) {
         foreach ($adm in (Import-Csv -LiteralPath $localAdminsCsv)) {
@@ -520,11 +540,34 @@ function Get-BundleExceptions {
                 continue
             }
 
+            $pName = [string]$adm.PrincipalName
+            $pSid = [string]$adm.PrincipalSid
+            $hostPrefix = "$($adm.HostName)\"
+            $isLocalPrincipal = $pName.StartsWith($hostPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+
             $matchedBaseline = $false
-            foreach ($allowed in $AllowedLocalAdmins) {
-                if ([string]::IsNullOrWhiteSpace($allowed)) { continue }
-                $leaf = ($adm.PrincipalName -split '\\')[-1]
-                if ($leaf -ieq $allowed.Trim() -or $adm.PrincipalName -ieq $allowed.Trim()) {
+            foreach ($rawAllowed in $AllowedLocalAdmins) {
+                if ([string]::IsNullOrWhiteSpace($rawAllowed)) { continue }
+                $allowed = $rawAllowed.Trim()
+
+                if ($allowed -match '^S-1-') {
+                    if ($pSid -ieq $allowed) { $matchedBaseline = $true; break }
+                }
+                elseif ($allowed -ieq '*-500') {
+                    $sidOk = $pSid.EndsWith('-500', [System.StringComparison]::Ordinal) -and
+                        (-not $localDomainSidPrefix -or $pSid.StartsWith($localDomainSidPrefix, [System.StringComparison]::OrdinalIgnoreCase))
+                    if ($isLocalPrincipal -and $sidOk) { $matchedBaseline = $true; break }
+                }
+                elseif ($allowed -ieq '*-512') {
+                    $sidPrefixOk = ($adDomainSidPrefixes.Count -eq 0) -or (
+                        ($pSid -match '^(S-1-5-21-\d+-\d+-\d+-)512$') -and $adDomainSidPrefixes.Contains($Matches[1])
+                    )
+                    if ((-not $isLocalPrincipal) -and $pSid.EndsWith('-512', [System.StringComparison]::Ordinal) -and ($adm.MemberClass -ine 'User') -and $sidPrefixOk) {
+                        $matchedBaseline = $true
+                        break
+                    }
+                }
+                elseif ($pName -ieq $allowed) {
                     $matchedBaseline = $true
                     break
                 }
@@ -535,50 +578,81 @@ function Get-BundleExceptions {
         }
     }
 
-    $localUsersCsv = Join-Path -Path $artDir -ChildPath 'local-users.csv'
-    if (Test-Path -LiteralPath $localUsersCsv -PathType Leaf) {
-        foreach ($usr in (Import-Csv -LiteralPath $localUsersCsv)) {
-            if ($usr.IsEnabled -ine 'true') { continue }
+    foreach ($usr in $localUsersRows) {
+        if ($usr.IsEnabled -ine 'true') { continue }
 
-            if ($usr.PasswordRequired -ieq 'false') {
-                $exceptions.Add((New-ExceptionRecord 'High' 'Local users' 'Password not required' "$($usr.HostName)\$($usr.AccountName)" 'Enabled local account does not require a password.'))
+        if ($usr.PasswordRequired -ieq 'false') {
+            $exceptions.Add((New-ExceptionRecord 'High' 'Local users' 'Password not required' "$($usr.HostName)\$($usr.AccountName)" 'Enabled local account does not require a password.'))
+        }
+        if ([string]::IsNullOrWhiteSpace($usr.PasswordExpiresUtc)) {
+            $exceptions.Add((New-ExceptionRecord 'Low' 'Local users' 'Password never expires' "$($usr.HostName)\$($usr.AccountName)" 'Enabled local account has no password expiration date.'))
+        }
+        $lastLogon = Parse-OptionalUtc -Text $usr.LastLogonUtc
+        if ($null -ne $lastLogon) {
+            $daysInactive = [math]::Round(($asOfUtc - $lastLogon).TotalDays, 0)
+            if ($daysInactive -gt $InactivityDays) {
+                $exceptions.Add((New-ExceptionRecord 'Medium' 'Local users' 'Dormant account' "$($usr.HostName)\$($usr.AccountName)" "Last logon was $daysInactive days before snapshot (threshold: $InactivityDays days)."))
             }
-            if ([string]::IsNullOrWhiteSpace($usr.PasswordExpiresUtc)) {
-                $exceptions.Add((New-ExceptionRecord 'Low' 'Local users' 'Password never expires' "$($usr.HostName)\$($usr.AccountName)" 'Enabled local account has no password expiration date.'))
+        }
+        else {
+            $createdProp = $usr.PSObject.Properties['WhenCreatedUtc']
+            $fallbackDate = if ($null -ne $createdProp) { Parse-OptionalUtc -Text ([string]$createdProp.Value) } else { $null }
+            $fallbackLabel = 'created'
+            if ($null -eq $fallbackDate) {
+                $fallbackDate = Parse-OptionalUtc -Text $usr.PasswordLastSetUtc
+                $fallbackLabel = 'password last set'
             }
-            $lastLogon = Parse-OptionalUtc -Text $usr.LastLogonUtc
-            if ($null -ne $lastLogon) {
-                $daysInactive = [math]::Round(($asOfUtc - $lastLogon).TotalDays, 0)
-                if ($daysInactive -gt $InactivityDays) {
-                    $exceptions.Add((New-ExceptionRecord 'Medium' 'Local users' 'Dormant account' "$($usr.HostName)\$($usr.AccountName)" "Last logon was $daysInactive days before snapshot (threshold: $InactivityDays days)."))
+
+            if ($null -ne $fallbackDate) {
+                $daysAge = [math]::Round(($asOfUtc - $fallbackDate).TotalDays, 0)
+                if ($daysAge -gt $InactivityDays) {
+                    $exceptions.Add((New-ExceptionRecord 'Medium' 'Local users' 'Dormant account' "$($usr.HostName)\$($usr.AccountName)" "Never logged on; $fallbackLabel $daysAge days before snapshot (threshold: $InactivityDays days)."))
                 }
+            }
+            else {
+                $exceptions.Add((New-ExceptionRecord 'Medium' 'Local users' 'Dormant account' "$($usr.HostName)\$($usr.AccountName)" 'Never logged on; no logon or creation timestamp recorded.'))
             }
         }
     }
 
-    $adUsersCsv = Join-Path -Path $artDir -ChildPath 'ad-users.csv'
-    if (Test-Path -LiteralPath $adUsersCsv -PathType Leaf) {
-        foreach ($usr in (Import-Csv -LiteralPath $adUsersCsv)) {
-            if ($usr.IsEnabled -ine 'true') { continue }
+    foreach ($usr in $adUsersRows) {
+        if ($usr.IsEnabled -ine 'true') { continue }
 
-            if ($usr.PasswordNotRequired -ieq 'true') {
-                $exceptions.Add((New-ExceptionRecord 'High' 'Active Directory' 'Password not required' $usr.SamAccountName 'PASSWD_NOTREQD flag set on enabled account.'))
+        if ($usr.PasswordNotRequired -ieq 'true') {
+            $exceptions.Add((New-ExceptionRecord 'High' 'Active Directory' 'Password not required' $usr.SamAccountName 'PASSWD_NOTREQD flag set on enabled account.'))
+        }
+        if ($usr.DoesNotRequirePreAuth -ieq 'true') {
+            $exceptions.Add((New-ExceptionRecord 'High' 'Active Directory' 'Kerberos pre-auth disabled' $usr.SamAccountName 'Account does not require Kerberos pre-authentication.'))
+        }
+        if ($usr.TrustedForDelegation -ieq 'true') {
+            $exceptions.Add((New-ExceptionRecord 'High' 'Active Directory' 'Unconstrained delegation' $usr.SamAccountName 'TRUSTED_FOR_DELEGATION flag set.'))
+        }
+        if ($usr.PasswordNeverExpires -ieq 'true' -and ($usr.DistinguishedName -notmatch 'OU=Service Accounts')) {
+            $exceptions.Add((New-ExceptionRecord 'Medium' 'Active Directory' 'Password never expires' $usr.SamAccountName 'Non-service account set to non-expiring password.'))
+        }
+        $lastLogon = Parse-OptionalUtc -Text $usr.LastLogonTimestampUtc
+        if ($null -ne $lastLogon) {
+            $daysInactive = [math]::Round(($asOfUtc - $lastLogon).TotalDays, 0)
+            if ($daysInactive -gt $InactivityDays) {
+                $exceptions.Add((New-ExceptionRecord 'Medium' 'Active Directory' 'Dormant account' $usr.SamAccountName "Last logon timestamp was $daysInactive days before snapshot."))
             }
-            if ($usr.DoesNotRequirePreAuth -ieq 'true') {
-                $exceptions.Add((New-ExceptionRecord 'High' 'Active Directory' 'Kerberos pre-auth disabled' $usr.SamAccountName 'Account does not require Kerberos pre-authentication.'))
+        }
+        else {
+            $fallbackDate = Parse-OptionalUtc -Text $usr.WhenCreatedUtc
+            $fallbackLabel = 'created'
+            if ($null -eq $fallbackDate) {
+                $fallbackDate = Parse-OptionalUtc -Text $usr.PasswordLastSetUtc
+                $fallbackLabel = 'password last set'
             }
-            if ($usr.TrustedForDelegation -ieq 'true') {
-                $exceptions.Add((New-ExceptionRecord 'High' 'Active Directory' 'Unconstrained delegation' $usr.SamAccountName 'TRUSTED_FOR_DELEGATION flag set.'))
-            }
-            if ($usr.PasswordNeverExpires -ieq 'true' -and ($usr.DistinguishedName -notmatch 'OU=Service Accounts')) {
-                $exceptions.Add((New-ExceptionRecord 'Medium' 'Active Directory' 'Password never expires' $usr.SamAccountName 'Non-service account set to non-expiring password.'))
-            }
-            $lastLogon = Parse-OptionalUtc -Text $usr.LastLogonTimestampUtc
-            if ($null -ne $lastLogon) {
-                $daysInactive = [math]::Round(($asOfUtc - $lastLogon).TotalDays, 0)
-                if ($daysInactive -gt $InactivityDays) {
-                    $exceptions.Add((New-ExceptionRecord 'Medium' 'Active Directory' 'Dormant account' $usr.SamAccountName "Last logon timestamp was $daysInactive days before snapshot."))
+
+            if ($null -ne $fallbackDate) {
+                $daysAge = [math]::Round(($asOfUtc - $fallbackDate).TotalDays, 0)
+                if ($daysAge -gt $InactivityDays) {
+                    $exceptions.Add((New-ExceptionRecord 'Medium' 'Active Directory' 'Dormant account' $usr.SamAccountName "Never logged on; $fallbackLabel $daysAge days before snapshot (threshold: $InactivityDays days)."))
                 }
+            }
+            else {
+                $exceptions.Add((New-ExceptionRecord 'Medium' 'Active Directory' 'Dormant account' $usr.SamAccountName 'Never logged on; no logon or creation timestamp recorded.'))
             }
         }
     }
@@ -634,93 +708,131 @@ function Test-TerminatedUsers {
     $departedRows = @(Import-Csv -LiteralPath $TerminationCsvPath)
     $adUsersCsv = Join-Path -Path $BundlePath -ChildPath 'artifacts\ad-users.csv'
     $adUsers = if (Test-Path -LiteralPath $adUsersCsv -PathType Leaf) { @(Import-Csv -LiteralPath $adUsersCsv) } else { @() }
+    $localUsersCsv = Join-Path -Path $BundlePath -ChildPath 'artifacts\local-users.csv'
+    $localUsers = if (Test-Path -LiteralPath $localUsersCsv -PathType Leaf) { @(Import-Csv -LiteralPath $localUsersCsv) } else { @() }
 
     $findings = [System.Collections.Generic.List[object]]::new()
-
-    if ($adUsers.Count -eq 0) {
-        $localUsersCsv = Join-Path -Path $BundlePath -ChildPath 'artifacts\local-users.csv'
-        $localUsers = if (Test-Path -LiteralPath $localUsersCsv -PathType Leaf) { @(Import-Csv -LiteralPath $localUsersCsv) } else { @() }
-
-        foreach ($rec in $departedRows) {
-            $uid = Get-RowField -Row $rec -CandidateNames @('UserId', 'EmployeeId', 'MemberId', 'Id')
-            $fullName = Get-RowField -Row $rec -CandidateNames @('FullName', 'Name', 'DisplayName')
-            $email = Get-RowField -Row $rec -CandidateNames @('Email', 'WorkEmail', 'UserPrincipalName')
-            $emailPrefix = if ($email -and $email.Contains('@')) { ($email -split '@')[0].ToLowerInvariant() } else { '' }
-            $depUtc = Parse-OptionalUtc -Text (Get-RowField -Row $rec -CandidateNames @('DepartureDateUtc', 'TerminationDateUtc', 'DepartureDate', 'EndDate'))
-            $retUtc = Parse-OptionalUtc -Text (Get-RowField -Row $rec -CandidateNames @('ReturnDateUtc', 'RehireDateUtc', 'ReturnDate'))
-            $isReturned = ($null -ne $retUtc -and $null -ne $depUtc -and $retUtc -gt $depUtc)
-
-            foreach ($lu in $localUsers) {
-                $acctLower = ([string]$lu.AccountName).Trim().ToLowerInvariant()
-                if ($emailPrefix -and ($acctLower -eq $emailPrefix -or $acctLower -eq ($emailPrefix -replace '\.', ''))) {
-                    $enabled = ($lu.IsEnabled -ieq 'true')
-                    $lastLogon = Parse-OptionalUtc -Text $lu.LastLogonUtc
-                    $status = if ($isReturned) { 'Rehired (excluded)' }
-                              elseif ($enabled -and $null -ne $depUtc -and $asOfUtc -gt $depUtc.AddHours($SlaHours)) { 'Active after termination' }
-                              elseif ($enabled) { 'Active (within grace period)' }
-                              elseif ($null -ne $lastLogon -and $null -ne $depUtc -and $lastLogon -gt $depUtc) { 'Post-termination logon' }
-                              else { 'Disabled' }
-
-                    $findings.Add([PSCustomObject]@{
-                        UserId         = $uid
-                        FullName       = $fullName
-                        Account        = "$($lu.HostName)\$($lu.AccountName)"
-                        MatchSource    = 'Local user'
-                        TerminationUtc = if ($null -ne $depUtc) { $depUtc.ToString('yyyy-MM-dd') } else { '' }
-                        IsEnabled      = $enabled
-                        LastLogon      = $lu.LastLogonUtc
-                        Result         = $status
-                    })
-                }
-            }
-        }
-        return @($findings)
-    }
 
     foreach ($rec in $departedRows) {
         $uid = Get-RowField -Row $rec -CandidateNames @('UserId', 'EmployeeId', 'MemberId', 'Id')
         $uidKey = $uid.ToLowerInvariant()
         $fullName = Get-RowField -Row $rec -CandidateNames @('FullName', 'Name', 'DisplayName')
         $email = (Get-RowField -Row $rec -CandidateNames @('Email', 'WorkEmail', 'UserPrincipalName')).ToLowerInvariant()
+        $emailPrefix = if ($email -and $email.Contains('@')) { ($email -split '@')[0] } else { '' }
+        $acctHint = (Get-RowField -Row $rec -CandidateNames @('AccountName', 'SamAccountName', 'Username')).ToLowerInvariant()
         $depUtc = Parse-OptionalUtc -Text (Get-RowField -Row $rec -CandidateNames @('DepartureDateUtc', 'TerminationDateUtc', 'DepartureDate', 'EndDate'))
         $retUtc = Parse-OptionalUtc -Text (Get-RowField -Row $rec -CandidateNames @('ReturnDateUtc', 'RehireDateUtc', 'ReturnDate'))
         $isReturned = ($null -ne $retUtc -and $null -ne $depUtc -and $retUtc -gt $depUtc)
 
-        $matched = @()
-        if ($uidKey) {
-            $matched = @($adUsers | Where-Object { $_.EmployeeId -and $_.EmployeeId.Trim().ToLowerInvariant() -eq $uidKey })
-        }
-        if ($matched.Count -eq 0 -and $email) {
-            $matched = @($adUsers | Where-Object {
-                ($_.Mail -and $_.Mail.Trim().ToLowerInvariant() -eq $email) -or
-                ($_.UserPrincipalName -and $_.UserPrincipalName.Trim().ToLowerInvariant() -eq $email)
-            })
+        $rowMatched = $false
+        $matchedAdSams = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+        if ($adUsers.Count -gt 0) {
+            $seenSids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $adMatches = [System.Collections.Generic.List[object]]::new()
+
+            if ($uidKey) {
+                foreach ($u in $adUsers) {
+                    if ($u.EmployeeId -and $u.EmployeeId.Trim().ToLowerInvariant() -eq $uidKey) {
+                        $key = if ($u.ObjectSid) { $u.ObjectSid } else { $u.SamAccountName }
+                        if ($seenSids.Add($key)) { $adMatches.Add($u) }
+                    }
+                }
+            }
+            if ($email) {
+                foreach ($u in $adUsers) {
+                    $mailMatch = ($u.Mail -and $u.Mail.Trim().ToLowerInvariant() -eq $email) -or
+                        ($u.UserPrincipalName -and $u.UserPrincipalName.Trim().ToLowerInvariant() -eq $email)
+                    if ($mailMatch) {
+                        $key = if ($u.ObjectSid) { $u.ObjectSid } else { $u.SamAccountName }
+                        if ($seenSids.Add($key)) { $adMatches.Add($u) }
+                    }
+                }
+            }
+            if ($acctHint) {
+                foreach ($u in $adUsers) {
+                    if ($u.SamAccountName -and $u.SamAccountName.Trim().ToLowerInvariant() -eq $acctHint) {
+                        $key = if ($u.ObjectSid) { $u.ObjectSid } else { $u.SamAccountName }
+                        if ($seenSids.Add($key)) { $adMatches.Add($u) }
+                    }
+                }
+            }
+
+            foreach ($ad in $adMatches) {
+                $rowMatched = $true
+                if ($ad.SamAccountName) { [void]$matchedAdSams.Add($ad.SamAccountName.Trim()) }
+                $enabled = ($ad.IsEnabled -ieq 'true')
+                $lastLogon = Parse-OptionalUtc -Text $ad.LastLogonTimestampUtc
+                $status = if ($isReturned) { 'Rehired (excluded)' }
+                          elseif ($null -eq $depUtc) { 'Missing termination date' }
+                          elseif ($enabled -and $asOfUtc -gt $depUtc.AddHours($SlaHours)) { 'Active after termination' }
+                          elseif ($enabled) { 'Active (within grace period)' }
+                          elseif ($null -ne $lastLogon -and $lastLogon -gt $depUtc.AddDays(14)) { 'Post-termination logon' }
+                          else { 'Disabled' }
+
+                $findings.Add([PSCustomObject]@{
+                    UserId         = $uid
+                    FullName       = $fullName
+                    Account        = $ad.SamAccountName
+                    MatchSource    = 'Directory'
+                    TerminationUtc = if ($null -ne $depUtc) { $depUtc.ToString('yyyy-MM-dd') } else { '' }
+                    IsEnabled      = $enabled
+                    LastLogon      = $ad.LastLogonTimestampUtc
+                    Result         = $status
+                })
+            }
         }
 
-        foreach ($ad in $matched) {
-            $enabled = ($ad.IsEnabled -ieq 'true')
-            $lastLogon = Parse-OptionalUtc -Text $ad.LastLogonTimestampUtc
-            $status = if ($isReturned) { 'Rehired (excluded)' }
-                      elseif ($null -eq $depUtc) { 'Missing termination date' }
-                      elseif ($enabled -and $asOfUtc -gt $depUtc.AddHours($SlaHours)) { 'Active after termination' }
-                      elseif ($enabled) { 'Active (within grace period)' }
-                      elseif ($null -ne $lastLogon -and $lastLogon -gt $depUtc.AddDays(14)) { 'Post-termination logon' }
-                      else { 'Disabled' }
+        if ($localUsers.Count -gt 0) {
+            foreach ($lu in $localUsers) {
+                $acctLower = ([string]$lu.AccountName).Trim().ToLowerInvariant()
+                if (-not $acctLower) { continue }
 
+                $localMatch = ($emailPrefix -and ($acctLower -eq $emailPrefix -or $acctLower -eq ($emailPrefix -replace '\.', ''))) -or
+                    ($acctHint -and $acctLower -eq $acctHint) -or
+                    ($uidKey -and $acctLower -eq $uidKey) -or
+                    $matchedAdSams.Contains($acctLower)
+
+                if (-not $localMatch) { continue }
+
+                $rowMatched = $true
+                $enabled = ($lu.IsEnabled -ieq 'true')
+                $lastLogon = Parse-OptionalUtc -Text $lu.LastLogonUtc
+                $status = if ($isReturned) { 'Rehired (excluded)' }
+                          elseif ($null -eq $depUtc) { 'Missing termination date' }
+                          elseif ($enabled -and $asOfUtc -gt $depUtc.AddHours($SlaHours)) { 'Active after termination' }
+                          elseif ($enabled) { 'Active (within grace period)' }
+                          elseif ($null -ne $lastLogon -and $lastLogon -gt $depUtc) { 'Post-termination logon' }
+                          else { 'Disabled' }
+
+                $findings.Add([PSCustomObject]@{
+                    UserId         = $uid
+                    FullName       = $fullName
+                    Account        = "$($lu.HostName)\$($lu.AccountName)"
+                    MatchSource    = 'Local user'
+                    TerminationUtc = if ($null -ne $depUtc) { $depUtc.ToString('yyyy-MM-dd') } else { '' }
+                    IsEnabled      = $enabled
+                    LastLogon      = $lu.LastLogonUtc
+                    Result         = $status
+                })
+            }
+        }
+
+        if (-not $rowMatched) {
             $findings.Add([PSCustomObject]@{
                 UserId         = $uid
                 FullName       = $fullName
-                Account        = $ad.SamAccountName
-                MatchSource    = 'Directory'
+                Account        = ''
+                MatchSource    = 'None'
                 TerminationUtc = if ($null -ne $depUtc) { $depUtc.ToString('yyyy-MM-dd') } else { '' }
-                IsEnabled      = $enabled
-                LastLogon      = $ad.LastLogonTimestampUtc
-                Result         = $status
+                IsEnabled      = $null
+                LastLogon      = ''
+                Result         = 'No match found'
             })
         }
     }
 
-    return @($findings | Sort-Object -Property Result, Account)
+    return @($findings | Sort-Object -Property Result, FullName, Account)
 }
 
 function Export-UserAccessReview {

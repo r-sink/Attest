@@ -210,7 +210,7 @@ Describe 'Scope Accuracy, Findings, and UAR Export' {
     }
 
     It 'flags baseline findings with editable columns and exports UAR CSV with blank sign-off columns' {
-        $ex = @(Get-BundleExceptions -BundlePath $script:ReviewCol.BundlePath -MinPasswordLength 14 -AllowedLocalAdmins @('Administrator'))
+        $ex = @(Get-BundleExceptions -BundlePath $script:ReviewCol.BundlePath -MinPasswordLength 14 -AllowedLocalAdmins @('*-500'))
         $ex.Count | Should -BeGreaterThan 0
         $ex[0].Status | Should -Be 'Open'
         $ex[0].PSObject.Properties.Name | Should -Contain 'Owner'
@@ -226,7 +226,7 @@ Describe 'Scope Accuracy, Findings, and UAR Export' {
         $uarRows[0].Reviewer | Should -Be ''
     }
 
-    It 'flags active departed directory users and excludes returned users' {
+    It 'reconciles AD and local terminated users together and keeps unmatched rows visible' {
         $synthBundle = Join-Path $script:ReviewSandbox 'synth-bundle'
         $synthArt = Join-Path $synthBundle 'artifacts'
         [void][System.IO.Directory]::CreateDirectory($synthArt)
@@ -234,15 +234,67 @@ Describe 'Scope Accuracy, Findings, and UAR Export' {
         Write-Utf8NoBom -LiteralPath (Join-Path $synthBundle 'manifest.json') -Content '{"collected_at_utc_end":"2026-12-20T00:00:00Z","controls":{}}'
         $adCsv = @(
             'Domain,SamAccountName,UserPrincipalName,DisplayName,EmployeeId,Mail,Department,Title,ObjectSid,IsEnabled,PasswordNeverExpires,PasswordNotRequired,ReversibleEncryption,SmartCardRequired,TrustedForDelegation,DoesNotRequirePreAuth,UacRaw,AdminCount,HasSpn,WhenCreatedUtc,WhenChangedUtc,PasswordLastSetUtc,LastLogonTimestampUtc,AccountExpiresUtc,DistinguishedName'
-            'example.local,tuser02-adm,tuser02-adm@example.local,Test User 02 Admin,10002,test.user02@example.local,IT,Admin,S-1-5-21-1-1002,true,false,false,false,false,false,false,512,,false,2025-01-01T00:00:00Z,2026-01-01T00:00:00Z,2026-01-01T00:00:00Z,unavailable,,CN=tuser02-adm,DC=example,DC=local'
-            'example.local,tuser03,tuser03@example.local,Test User 03,10003,test.user03@example.local,Operations,Staff,S-1-5-21-1-1003,true,false,false,false,false,false,false,512,,false,2025-01-01T00:00:00Z,2026-11-10T00:00:00Z,2026-11-10T00:00:00Z,2026-12-15T00:00:00Z,,CN=tuser03,DC=example,DC=local'
+            'example.local,tuser02-adm,tuser02-adm@example.local,Test User 02 Admin,10002,test.user02@example.local,IT,Admin,S-1-5-21-1-2-3-1002,true,false,false,false,false,false,false,512,,false,2025-01-01T00:00:00Z,2026-01-01T00:00:00Z,2026-01-01T00:00:00Z,unavailable,,CN=tuser02-adm,DC=example,DC=local'
+            'example.local,tuser03,tuser03@example.local,Test User 03,10003,test.user03@example.local,Operations,Staff,S-1-5-21-1-2-3-1003,true,false,false,false,false,false,false,512,,false,2025-01-01T00:00:00Z,2026-11-10T00:00:00Z,2026-11-10T00:00:00Z,2026-12-15T00:00:00Z,,CN=tuser03,DC=example,DC=local'
+            'example.local,newuser01,newuser01@example.local,New User 01,10099,new.user01@example.local,IT,Staff,S-1-5-21-1-2-3-1099,true,false,false,false,false,false,false,512,,false,2026-12-15T00:00:00Z,2026-12-15T00:00:00Z,2026-12-15T00:00:00Z,unavailable,,CN=newuser01,DC=example,DC=local'
         ) -join "`n"
         Write-Utf8NoBom -LiteralPath (Join-Path $synthArt 'ad-users.csv') -Content ($adCsv + "`n")
 
+        $localUsersCsv = @(
+            'HostName,AccountName,Sid,IsEnabled,PasswordRequired,UserMayChangePwd,PasswordLastSetUtc,PasswordExpiresUtc,LastLogonUtc,AccountExpiresUtc,PrincipalSource,Description'
+            'HOST01,Administrator,S-1-5-21-100-200-300-500,true,true,true,2026-12-01T00:00:00Z,2027-03-01T00:00:00Z,2026-12-19T00:00:00Z,,Local,'
+            'HOST01,test.user01,S-1-5-21-100-200-300-1001,true,true,true,2025-05-01T00:00:00Z,2027-03-01T00:00:00Z,unavailable,,Local,'
+        ) -join "`n"
+        Write-Utf8NoBom -LiteralPath (Join-Path $synthArt 'local-users.csv') -Content ($localUsersCsv + "`n")
+
+        $localAdminsCsv = @(
+            'HostName,GroupName,GroupSid,PrincipalName,PrincipalSid,MemberClass,IsOrphanedSid,IsBuiltInAdmin,AdsiPath'
+            'HOST01,Administrators,S-1-5-32-544,HOST01\Administrator,S-1-5-21-100-200-300-500,User,false,true,WinNT://HOST01/Administrator'
+            'HOST01,Administrators,S-1-5-32-544,EVILCORP\Administrator,S-1-5-21-999-888-777-500,User,false,false,WinNT://EVILCORP/Administrator'
+            'HOST01,Administrators,S-1-5-32-544,HOST01\Domain Admins,S-1-5-21-100-200-300-1005,User,false,false,WinNT://HOST01/Domain Admins'
+            'HOST01,Administrators,S-1-5-32-544,CORP\Domain Admins,S-1-5-21-1-2-3-512,Group,false,false,WinNT://CORP/Domain Admins'
+            'HOST01,Administrators,S-1-5-32-544,CORP\Workstation-Admins,S-1-5-21-1-2-3-2100,Group,false,false,WinNT://CORP/Workstation-Admins'
+            'HOST01,Administrators,S-1-5-32-544,EVILCORP\Workstation-Admins,S-1-5-21-999-888-777-2100,Group,false,false,WinNT://EVILCORP/Workstation-Admins'
+        ) -join "`n"
+        Write-Utf8NoBom -LiteralPath (Join-Path $synthArt 'local-administrators.csv') -Content ($localAdminsCsv + "`n")
+
         $depSample = Join-Path $script:RepoRoot 'samples\terminations.sample.csv'
         $termResults = @(Test-TerminatedUsers -BundlePath $synthBundle -TerminationCsvPath $depSample)
+        # All 4 sample leavers must appear: 1 local-only match, 1 AD match, 1 rehired, 1 unmatched.
+        $termResults.Count | Should -Be 4
+        ($termResults | Where-Object { $_.UserId -eq '10001' }).Account | Should -Be 'HOST01\test.user01'
+        ($termResults | Where-Object { $_.UserId -eq '10001' }).Result | Should -Be 'Active after termination'
         ($termResults | Where-Object { $_.Account -eq 'tuser02-adm' }).Result | Should -Be 'Active after termination'
         ($termResults | Where-Object { $_.Account -eq 'tuser03' }).Result | Should -Be 'Rehired (excluded)'
+        ($termResults | Where-Object { $_.FullName -eq 'Test Member 01' }).Result | Should -Be 'No match found'
+        ($termResults | Where-Object { $_.FullName -eq 'Test Member 01' }).MatchSource | Should -Be 'None'
+
+        # Never-logged-on accounts fall back to creation/password-set date for dormancy; new accounts stay clear.
+        $ex = @(Get-BundleExceptions -BundlePath $synthBundle -InactivityDays 90 -AllowedLocalAdmins @('*-500', '*-512', 'CORP\Workstation-Admins'))
+        $dormantSubjects = @($ex | Where-Object { $_.Rule -eq 'Dormant account' } | Select-Object -ExpandProperty Subject)
+        $dormantSubjects | Should -Contain 'tuser02-adm'
+        $dormantSubjects | Should -Contain 'HOST01\test.user01'
+        $dormantSubjects | Should -Not -Contain 'newuser01'
+
+        # Admin baseline compares SIDs or full names, rejecting spoofed short names.
+        $unexpectedAdmins = @($ex | Where-Object { $_.Rule -eq 'Unexpected administrator' } | Select-Object -ExpandProperty Subject)
+        $unexpectedAdmins | Should -Contain 'EVILCORP\Administrator'
+        $unexpectedAdmins | Should -Contain 'HOST01\Domain Admins'
+        $unexpectedAdmins | Should -Contain 'EVILCORP\Workstation-Admins'
+        $unexpectedAdmins | Should -Not -Contain 'HOST01\Administrator'
+        $unexpectedAdmins | Should -Not -Contain 'CORP\Domain Admins'
+        $unexpectedAdmins | Should -Not -Contain 'CORP\Workstation-Admins'
+    }
+
+    It 'aligns TerminatedUsers.pq column aliases with samples/terminations.sample.csv' {
+        $sampleHeader = (Get-Content -LiteralPath (Join-Path $script:RepoRoot 'samples\terminations.sample.csv') -TotalCount 1) -split ','
+        $pqText = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'powerquery\TerminatedUsers.pq') -Raw
+        foreach ($col in @('UserId', 'Email', 'DepartureDateUtc', 'ReturnDateUtc')) {
+            $sampleHeader | Should -Contain $col
+            $pqText | Should -Match ([regex]::Escape('"' + $col + '"'))
+        }
+        $pqText | Should -Match 'NO_MATCH_FOUND'
+        $pqText | Should -Match 'local-users\.csv'
     }
 
     It 'emits a single-line JSON summary under 1,000 chars with matching exit code for -SummaryOnly' {

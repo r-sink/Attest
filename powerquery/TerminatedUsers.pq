@@ -1,4 +1,5 @@
-// Reconciles a terminated-users CSV against ad-users.csv (EmployeeId first, then email/UPN).
+// Reconciles a terminated-users CSV against ad-users.csv and local-users.csv.
+// Accepts sample headers (UserId, Email, DepartureDateUtc, ReturnDateUtc) or HR headers (EmployeeId, WorkEmail, TerminationDateUtc, RehireDateUtc).
 let
     BundlePath = pBundlePath,
     TerminationsCsvPath = pTerminationsCsvPath,
@@ -22,23 +23,58 @@ let
     ParseBool = (val as nullable text) as nullable logical =>
         if val = null or Text.Trim(val) = "" then null else Logical.FromText(Text.Lower(Text.Trim(val))),
 
+    PickField = (r as record, candidates as list) as nullable text =>
+        let
+            vals = List.Transform(candidates, (c) => if Record.HasFields(r, c) then Record.Field(r, c) else null),
+            nonEmpty = List.Select(vals, (v) => v <> null and Text.Trim(Text.From(v)) <> "")
+        in
+            if List.Count(nonEmpty) > 0 then Text.Trim(Text.From(nonEmpty{0})) else null,
+
     TermRaw = Csv.Document(File.Contents(TerminationsCsvPath), [Delimiter = ",", Encoding = 65001, QuoteStyle = QuoteStyle.Csv]),
     TermHeaders = Table.PromoteHeaders(TermRaw, [PromoteAllScalars = true]),
+    TermIndexed = Table.AddIndexColumn(TermHeaders, "_RowId", 1, 1, Int64.Type),
     TermClean = Table.Buffer(
-        Table.TransformColumns(
-            Table.AddColumn(
-                Table.AddColumn(TermHeaders, "_TermEmpKey", each NormKey([EmployeeId]), type nullable text),
-                "_TermEmailKey", each NormKey([WorkEmail]), type nullable text
-            ),
-            {
-                {"TerminationDateUtc", ParseUtc, type nullable datetimezone},
-                {"RehireDateUtc", ParseUtc, type nullable datetimezone}
-            }
+        Table.AddColumn(
+            TermIndexed,
+            "_Norm",
+            (r as record) as record =>
+                let
+                    uid = PickField(r, {"UserId", "EmployeeId", "MemberId", "Id"}),
+                    fullName = PickField(r, {"FullName", "Name", "DisplayName"}),
+                    email = PickField(r, {"Email", "WorkEmail", "UserPrincipalName"}),
+                    emailKey = NormKey(email),
+                    emailPrefix = if emailKey <> null and Text.Contains(emailKey, "@") then Text.BeforeDelimiter(emailKey, "@") else null,
+                    depUtc = ParseUtc(PickField(r, {"DepartureDateUtc", "TerminationDateUtc", "DepartureDate", "EndDate"})),
+                    retUtc = ParseUtc(PickField(r, {"ReturnDateUtc", "RehireDateUtc", "ReturnDate"}))
+                in
+                    [
+                        UserId = uid,
+                        FullName = fullName,
+                        Email = email,
+                        TerminationDateUtc = depUtc,
+                        RehireDateUtc = retUtc,
+                        _TermEmpKey = NormKey(uid),
+                        _TermEmailKey = emailKey,
+                        _TermPrefixKey = emailPrefix,
+                        _TermPrefixNoDot = if emailPrefix = null then null else Text.Replace(emailPrefix, ".", "")
+                    ]
+        )
+    ),
+    TermBase = Table.Buffer(
+        Table.ExpandRecordColumn(
+            Table.SelectColumns(TermClean, {"_RowId", "_Norm"}),
+            "_Norm",
+            {"UserId", "FullName", "Email", "TerminationDateUtc", "RehireDateUtc", "_TermEmpKey", "_TermEmailKey", "_TermPrefixKey", "_TermPrefixNoDot"}
         )
     ),
 
-    AdRaw = Csv.Document(File.Contents(NormalizedRoot & "artifacts\ad-users.csv"), [Delimiter = ",", Encoding = 65001, QuoteStyle = QuoteStyle.Csv]),
-    AdHeaders = Table.PromoteHeaders(AdRaw, [PromoteAllScalars = true]),
+    ReadCsvOrEmpty = (relPath as text, expectedCols as list) as table =>
+        let
+            loaded = try Csv.Document(File.Contents(NormalizedRoot & relPath), [Delimiter = ",", Encoding = 65001, QuoteStyle = QuoteStyle.Csv]) otherwise null
+        in
+            if loaded = null then #table(expectedCols, {}) else Table.PromoteHeaders(loaded, [PromoteAllScalars = true]),
+
+    AdHeaders = ReadCsvOrEmpty("artifacts\ad-users.csv", {"SamAccountName", "UserPrincipalName", "EmployeeId", "Mail", "ObjectSid", "IsEnabled", "WhenChangedUtc", "LastLogonTimestampUtc", "DistinguishedName"}),
     AdClean = Table.Buffer(
         Table.TransformColumns(
             Table.AddColumn(
@@ -57,24 +93,24 @@ let
     ),
 
     // Match EmployeeId first so secondary/admin accounts sharing an ID aren't dropped.
-    TermWithEmp = Table.SelectRows(TermClean, each [_TermEmpKey] <> null),
+    TermWithEmp = Table.SelectRows(TermBase, each [_TermEmpKey] <> null),
     AdWithEmp = Table.SelectRows(AdClean, each [_AdEmpKey] <> null),
     EmpMatchesRaw = Table.NestedJoin(TermWithEmp, {"_TermEmpKey"}, AdWithEmp, {"_AdEmpKey"}, "AdMatch", JoinKind.Inner),
     EmpMatches = Table.AddColumn(
-        Table.ExpandTableColumn(
-            EmpMatchesRaw, "AdMatch",
-            {"SamAccountName", "UserPrincipalName", "ObjectSid", "IsEnabled", "WhenChangedUtc", "LastLogonTimestampUtc", "DistinguishedName"}
+        Table.AddColumn(
+            Table.ExpandTableColumn(
+                EmpMatchesRaw, "AdMatch",
+                {"SamAccountName", "ObjectSid", "IsEnabled", "LastLogonTimestampUtc", "DistinguishedName"}
+            ),
+            "MatchSource", each "Directory", type text
         ),
         "MatchBasis", each "EmployeeId", type text
     ),
 
-    MatchedTermEmpKeys = List.Buffer(List.Distinct(EmpMatches[_TermEmpKey])),
+    MatchedAdRowIds = List.Buffer(List.Distinct(EmpMatches[_RowId])),
     MatchedAdSids = List.Buffer(List.Distinct(EmpMatches[ObjectSid])),
 
-    TermRemaining = Table.SelectRows(
-        TermClean,
-        each [_TermEmailKey] <> null and (([_TermEmpKey] = null) or not List.Contains(MatchedTermEmpKeys, [_TermEmpKey]))
-    ),
+    TermForEmail = Table.SelectRows(TermBase, each [_TermEmailKey] <> null and not List.Contains(MatchedAdRowIds, [_RowId])),
     AdRemaining = Table.SelectRows(AdClean, each not List.Contains(MatchedAdSids, [ObjectSid])),
     AdRemainingKeyed = Table.AddColumn(
         AdRemaining, "_AdFallbackEmail",
@@ -82,22 +118,99 @@ let
         type nullable text
     ),
     EmailMatchesRaw = Table.NestedJoin(
-        TermRemaining, {"_TermEmailKey"},
+        TermForEmail, {"_TermEmailKey"},
         Table.SelectRows(AdRemainingKeyed, each [_AdFallbackEmail] <> null), {"_AdFallbackEmail"},
         "AdMatch", JoinKind.Inner
     ),
     EmailMatches = Table.AddColumn(
-        Table.ExpandTableColumn(
-            EmailMatchesRaw, "AdMatch",
-            {"SamAccountName", "UserPrincipalName", "ObjectSid", "IsEnabled", "WhenChangedUtc", "LastLogonTimestampUtc", "DistinguishedName"}
+        Table.AddColumn(
+            Table.ExpandTableColumn(
+                EmailMatchesRaw, "AdMatch",
+                {"SamAccountName", "ObjectSid", "IsEnabled", "LastLogonTimestampUtc", "DistinguishedName"}
+            ),
+            "MatchSource", each "Directory", type text
         ),
         "MatchBasis", each "EmailOrUpn", type text
     ),
 
-    CombinedMatches = Table.Combine({EmpMatches, EmailMatches}),
+    // Also reconcile local-users.csv even when AD accounts are present.
+    LocalHeaders = ReadCsvOrEmpty("artifacts\local-users.csv", {"HostName", "AccountName", "Sid", "IsEnabled", "LastLogonUtc"}),
+    LocalClean = Table.Buffer(
+        Table.TransformColumns(
+            Table.AddColumn(
+                Table.AddColumn(LocalHeaders, "_LocalKey", each NormKey([AccountName]), type nullable text),
+                "SamAccountName", each if [HostName] <> null and [HostName] <> "" then [HostName] & "\" & [AccountName] else [AccountName], type nullable text
+            ),
+            {
+                {"IsEnabled", ParseBool, type nullable logical},
+                {"LastLogonUtc", ParseUtc, type nullable datetimezone}
+            }
+        )
+    ),
+    LocalRenamed = Table.RenameColumns(LocalClean, {{"Sid", "ObjectSid"}, {"LastLogonUtc", "LastLogonTimestampUtc"}}),
+    LocalWithDn = Table.AddColumn(LocalRenamed, "DistinguishedName", each null, type nullable text),
+
+    LocalPrefixRaw = Table.NestedJoin(
+        Table.SelectRows(TermBase, each [_TermPrefixKey] <> null), {"_TermPrefixKey"},
+        Table.SelectRows(LocalWithDn, each [_LocalKey] <> null), {"_LocalKey"},
+        "LocalMatch", JoinKind.Inner
+    ),
+    LocalPrefixMatches = Table.AddColumn(
+        Table.AddColumn(
+            Table.ExpandTableColumn(
+                LocalPrefixRaw, "LocalMatch",
+                {"SamAccountName", "ObjectSid", "IsEnabled", "LastLogonTimestampUtc", "DistinguishedName"}
+            ),
+            "MatchSource", each "Local user", type text
+        ),
+        "MatchBasis", each "LocalAccountPrefix", type text
+    ),
+
+    LocalNoDotRaw = Table.NestedJoin(
+        Table.SelectRows(TermBase, each [_TermPrefixNoDot] <> null and [_TermPrefixNoDot] <> [_TermPrefixKey]), {"_TermPrefixNoDot"},
+        Table.SelectRows(LocalWithDn, each [_LocalKey] <> null), {"_LocalKey"},
+        "LocalMatch", JoinKind.Inner
+    ),
+    LocalNoDotMatches = Table.AddColumn(
+        Table.AddColumn(
+            Table.ExpandTableColumn(
+                LocalNoDotRaw, "LocalMatch",
+                {"SamAccountName", "ObjectSid", "IsEnabled", "LastLogonTimestampUtc", "DistinguishedName"}
+            ),
+            "MatchSource", each "Local user", type text
+        ),
+        "MatchBasis", each "LocalAccountPrefix", type text
+    ),
+
+    AllMatches = Table.Buffer(Table.Combine({EmpMatches, EmailMatches, LocalPrefixMatches, LocalNoDotMatches})),
+    AllMatchedRowIds = List.Buffer(List.Distinct(AllMatches[_RowId])),
+
+    // Keep every input row visible in the output even when no account matched.
+    UnmatchedBase = Table.SelectRows(TermBase, each not List.Contains(AllMatchedRowIds, [_RowId])),
+    UnmatchedRows = Table.AddColumn(
+        Table.AddColumn(
+            Table.AddColumn(
+                Table.AddColumn(
+                    Table.AddColumn(
+                        Table.AddColumn(
+                            Table.AddColumn(UnmatchedBase, "SamAccountName", each null, type nullable text),
+                            "ObjectSid", each null, type nullable text
+                        ),
+                        "IsEnabled", each null, type nullable logical
+                    ),
+                    "LastLogonTimestampUtc", each null, type nullable datetimezone
+                ),
+                "DistinguishedName", each null, type nullable text
+            ),
+            "MatchSource", each "None", type text
+        ),
+        "MatchBasis", each "None", type text
+    ),
+
+    Combined = Table.Combine({AllMatches, UnmatchedRows}),
 
     Evaluated = Table.AddColumn(
-        CombinedMatches,
+        Combined,
         "Assessment",
         (r as record) as record =>
             let
@@ -106,12 +219,14 @@ let
                 isRehired = rehireUtc <> null and termUtc <> null and rehireUtc > termUtc,
                 slaDeadline = if termUtc = null then null else termUtc + #duration(0, RevocationSlaHours, 0, 0),
                 hoursPastTerm = if termUtc = null then null else Duration.TotalHours(AsOfUtc - termUtc),
+                skewDays = if r[MatchSource] = "Directory" then ReplicationSkewBufferDays else 0,
                 postTermLogon =
                     r[LastLogonTimestampUtc] <> null and
                     termUtc <> null and
-                    r[LastLogonTimestampUtc] > (termUtc + #duration(ReplicationSkewBufferDays, 0, 0, 0)),
+                    r[LastLogonTimestampUtc] > (termUtc + #duration(skewDays, 0, 0, 0)),
                 result =
-                    if isRehired then "EXCLUDED_REHIRED"
+                    if r[MatchSource] = "None" then "NO_MATCH_FOUND"
+                    else if isRehired then "EXCLUDED_REHIRED"
                     else if termUtc = null then "REVIEW_MISSING_TERM_DATE"
                     else if r[IsEnabled] = true and AsOfUtc > slaDeadline then "EXCEPTION_ACTIVE_POST_TERM"
                     else if r[IsEnabled] = true and AsOfUtc <= slaDeadline then "PENDING_WITHIN_SLA"
@@ -134,8 +249,8 @@ let
 
     Final = Table.RemoveColumns(
         Table.ExpandRecordColumn(Evaluated, "Assessment", {"AsOfUtc", "HoursPastTermination", "SlaDeadlineUtc", "TestResult"}),
-        {"_TermEmpKey", "_TermEmailKey"}
+        {"_RowId", "_TermEmpKey", "_TermEmailKey", "_TermPrefixKey", "_TermPrefixNoDot"}
     ),
-    Sorted = Table.Sort(Final, {{"TestResult", Order.Ascending}, {"TerminationDateUtc", Order.Descending}, {"SamAccountName", Order.Ascending}})
+    Sorted = Table.Sort(Final, {{"TestResult", Order.Ascending}, {"TerminationDateUtc", Order.Descending}, {"FullName", Order.Ascending}, {"SamAccountName", Order.Ascending}})
 in
     Sorted

@@ -653,7 +653,8 @@ function New-AppWindowIcon {
                             <TextBlock Grid.Column="4" Text="Inactive (d)" VerticalAlignment="Center" Margin="0,0,6,0"/>
                             <TextBox Name="TxtBaselineInactive" Grid.Column="5" Text="90" Margin="0,0,14,0"/>
                             <TextBlock Grid.Column="6" Text="Allowed admins" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <TextBox Name="TxtBaselineAdmins" Grid.Column="7" Text="Administrator, Domain Admins" Margin="0,0,4,0"/>
+                            <TextBox Name="TxtBaselineAdmins" Grid.Column="7" Text="*-500, *-512" Margin="0,0,4,0"
+                                     ToolTip="Match by SID (S-1-...), *-500 (local built-in admin), *-512 (Domain Admins), or full DOMAIN\Name"/>
                         </Grid>
 
                         <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,0,0,10">
@@ -1840,7 +1841,9 @@ $ui.BtnRunTermCheck.Add_Click({
 
     $termRows = @(Test-TerminatedUsers -BundlePath $bPath -TerminationCsvPath $termPath)
     $ui.GridTermResults.ItemsSource = $termRows
-    $ui.TxtStatus.Text = "Checked termination list: $($termRows.Count) matched account(s)."
+    $matchedCount = @($termRows | Where-Object { $_.MatchSource -ne 'None' }).Count
+    $unmatchedCount = $termRows.Count - $matchedCount
+    $ui.TxtStatus.Text = "Checked termination list: $matchedCount matched, $unmatchedCount unmatched."
 })
 
 $ui.BtnRunVerify.Add_Click({

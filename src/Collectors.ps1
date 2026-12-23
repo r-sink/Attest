@@ -411,7 +411,7 @@ function Get-LocalHostAccessEvidence {
             PrincipalSid   = $sidValue
             MemberClass    = if ($isOrphaned) { 'UnresolvedSid' } else { $memberClass }
             IsOrphanedSid  = $isOrphaned
-            IsBuiltInAdmin = $sidValue.EndsWith('-500', [System.StringComparison]::Ordinal)
+            IsBuiltInAdmin = ($sidValue.EndsWith('-500', [System.StringComparison]::Ordinal) -and $resolvedName.StartsWith("$hostName\", [System.StringComparison]::OrdinalIgnoreCase))
             AdsiPath       = $adsPath
         })
     }

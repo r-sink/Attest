@@ -1,12 +1,12 @@
 // Local Administrators membership check against an approved baseline list.
 let
     BundlePath = pBundlePath,
-    // Substring match (case-insensitive) against PrincipalName
-    ApprovedPrincipalNames = {
-        "Domain Admins",
-        "Workstation-Admins"
+    // Exact full PrincipalName (DOMAIN\Account) or exact SID (S-1-...) entries.
+    ApprovedPrincipals = {
+        "CORP\Workstation-Admins"
     },
-    AllowBuiltInRid500 = true,
+    AllowLocalBuiltInRid500 = true,
+    AllowDomainAdminsRid512 = true,
 
     NormalizedRoot = Text.TrimEnd(Text.Replace(BundlePath, "/", "\"), "\") & "\",
     Manifest = Json.Document(File.Contents(NormalizedRoot & "manifest.json")),
@@ -33,14 +33,22 @@ let
         "Review",
         (r as record) as record =>
             let
+                hostName = if r[HostName] = null then "" else r[HostName],
                 pName = if r[PrincipalName] = null then "" else r[PrincipalName],
                 pSid = if r[PrincipalSid] = null then "" else r[PrincipalSid],
-                isDomainAdminsRid = Text.EndsWith(pSid, "-512"),
-                isNamedBaseline = List.AnyTrue(List.Transform(ApprovedPrincipalNames, (a) => Text.Contains(pName, a, Comparer.OrdinalIgnoreCase))),
-                isBuiltInApproved = AllowBuiltInRid500 and r[IsBuiltInAdmin] = true,
+                memberClass = if r[MemberClass] = null then "" else r[MemberClass],
+                isLocalPrincipal = hostName <> "" and Text.StartsWith(pName, hostName & "\", Comparer.OrdinalIgnoreCase),
+                isLocalBuiltIn500 = AllowLocalBuiltInRid500 and isLocalPrincipal and Text.EndsWith(pSid, "-500"),
+                isDomainAdmins512 = AllowDomainAdminsRid512 and (not isLocalPrincipal) and Text.EndsWith(pSid, "-512") and Comparer.OrdinalIgnoreCase(memberClass, "User") <> 0,
+                isExactBaseline = List.AnyTrue(
+                    List.Transform(
+                        ApprovedPrincipals,
+                        (a) => Comparer.OrdinalIgnoreCase(pName, a) = 0 or Comparer.OrdinalIgnoreCase(pSid, a) = 0
+                    )
+                ),
                 status =
                     if r[IsOrphanedSid] = true then "EXCEPTION_ORPHANED_SID"
-                    else if isBuiltInApproved or isDomainAdminsRid or isNamedBaseline then "BASELINE_APPROVED"
+                    else if isLocalBuiltIn500 or isDomainAdmins512 or isExactBaseline then "BASELINE_APPROVED"
                     else "EXCEPTION_NON_BASELINE_ADMIN"
             in
                 [
