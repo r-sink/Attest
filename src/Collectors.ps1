@@ -40,6 +40,137 @@ function Escape-LdapFilterValue {
     return $escaped
 }
 
+function ConvertFrom-AdFileTimeTicks {
+    param([AllowNull()][object]$FileTime)
+
+    if ($null -eq $FileTime) { return [int64]0 }
+    [int64]$raw = 0
+    if ($FileTime -is [int64] -or $FileTime -is [int32]) {
+        $raw = [int64]$FileTime
+    }
+    elseif ($FileTime -is [string] -and [int64]::TryParse($FileTime, [ref]$raw)) {
+    }
+    else {
+        $highProp = $FileTime.PSObject.Properties['HighPart']
+        $lowProp = $FileTime.PSObject.Properties['LowPart']
+        if ($null -eq $highProp -or $null -eq $lowProp) { return [int64]0 }
+        $high = [int64]$highProp.Value
+        $low = [uint32]([BitConverter]::ToUInt32([BitConverter]::GetBytes([int32]$lowProp.Value), 0))
+        $raw = ($high -shl 32) -bor [int64]$low
+    }
+
+    if ($raw -le 0 -or $raw -eq [int64]::MaxValue) { return [int64]0 }
+    return $raw
+}
+
+function Merge-AdLastLogonTicks {
+    param(
+        [AllowEmptyCollection()][hashtable[]]$DcSnapshots = @()
+    )
+
+    $maxBySid = @{}
+    foreach ($snap in $DcSnapshots) {
+        if ($null -eq $snap) { continue }
+        foreach ($sid in $snap.Keys) {
+            $ticks = [int64]$snap[$sid]
+            if ($ticks -le 0) { continue }
+            if (-not $maxBySid.ContainsKey($sid) -or $ticks -gt [int64]$maxBySid[$sid]) {
+                $maxBySid[$sid] = $ticks
+            }
+        }
+    }
+    return $maxBySid
+}
+
+function Resolve-AdEffectiveLastLogon {
+    param(
+        [int64]$ExactTicks = 0,
+        [int64]$ReplicatedTicks = 0,
+        [bool]$ExactQueried = $false
+    )
+
+    if (-not $ExactQueried) {
+        return [PSCustomObject]@{
+            ExactLastLogonUtc = ''
+            LastLogonSource   = if ($ReplicatedTicks -gt 0) { 'lastLogonTimestamp' } else { 'unavailable' }
+        }
+    }
+
+    if ($ExactTicks -gt 0 -and $ExactTicks -ge $ReplicatedTicks) {
+        return [PSCustomObject]@{
+            ExactLastLogonUtc = [DateTime]::FromFileTimeUtc($ExactTicks).ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+            LastLogonSource   = 'lastLogon'
+        }
+    }
+
+    if ($ReplicatedTicks -gt 0) {
+        return [PSCustomObject]@{
+            ExactLastLogonUtc = [DateTime]::FromFileTimeUtc($ReplicatedTicks).ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+            LastLogonSource   = 'lastLogonTimestamp'
+        }
+    }
+
+    return [PSCustomObject]@{
+        ExactLastLogonUtc = 'unavailable'
+        LastLogonSource   = 'unavailable'
+    }
+}
+
+function Get-AdDomainControllerLastLogons {
+    param(
+        [string[]]$DcNames,
+        [string]$SearchBaseDn
+    )
+
+    $snapshots = [System.Collections.Generic.List[hashtable]]::new()
+    $queried = [System.Collections.Generic.List[string]]::new()
+    $unreachable = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($dcName in $DcNames) {
+        if ([string]::IsNullOrWhiteSpace($dcName)) { continue }
+        $dcEntry = $null
+        $dcSearcher = $null
+        $dcResults = $null
+        try {
+            $dcEntry = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$dcName/$SearchBaseDn")
+            $dcSearcher = [System.DirectoryServices.DirectorySearcher]::new($dcEntry)
+            $dcSearcher.Filter = '(&(objectCategory=person)(objectClass=user))'
+            $dcSearcher.SearchScope = [System.DirectoryServices.SearchScope]::Subtree
+            $dcSearcher.PageSize = 1000
+            $dcSearcher.CacheResults = $false
+            [void]$dcSearcher.PropertiesToLoad.Add('objectsid')
+            [void]$dcSearcher.PropertiesToLoad.Add('lastlogon')
+
+            $dcResults = $dcSearcher.FindAll()
+            $dcMap = @{}
+            foreach ($sr in $dcResults) {
+                $p = $sr.Properties
+                $sidBytes = Get-LdapScalar -Properties $p -AttributeName 'objectsid'
+                if (-not ($sidBytes -is [byte[]])) { continue }
+                $sidStr = [System.Security.Principal.SecurityIdentifier]::new($sidBytes, 0).Value
+                $ticks = ConvertFrom-AdFileTimeTicks -FileTime (Get-LdapScalar -Properties $p -AttributeName 'lastlogon')
+                if ($ticks -gt 0) { $dcMap[$sidStr] = $ticks }
+            }
+            $snapshots.Add($dcMap)
+            $queried.Add($dcName)
+        }
+        catch {
+            $unreachable.Add($dcName)
+        }
+        finally {
+            if ($null -ne $dcResults) { $dcResults.Dispose() }
+            if ($null -ne $dcSearcher) { $dcSearcher.Dispose() }
+            if ($null -ne $dcEntry) { $dcEntry.Dispose() }
+        }
+    }
+
+    return [PSCustomObject]@{
+        MaxTicksBySid  = Merge-AdLastLogonTicks -DcSnapshots $snapshots.ToArray()
+        QueriedDcs     = $queried.ToArray()
+        UnreachableDcs = $unreachable.ToArray()
+    }
+}
+
 function Get-AdAccountEvidence {
     [CmdletBinding()]
     param(
@@ -49,13 +180,15 @@ function Get-AdAccountEvidence {
             'Domain Admins', 'Enterprise Admins', 'Schema Admins', 'Administrators',
             'Account Operators', 'Backup Operators', 'Server Operators',
             'DnsAdmins', 'Group Policy Creator Owners'
-        )
+        ),
+        [switch]$ExactLastLogon
     )
 
     $rootDn = $SearchBaseDn
     $resolvedDomain = $DomainName
+    $adDomain = $null
 
-    if ([string]::IsNullOrWhiteSpace($rootDn)) {
+    if ([string]::IsNullOrWhiteSpace($rootDn) -or $ExactLastLogon) {
         try {
             $adDomain = if ([string]::IsNullOrWhiteSpace($DomainName)) {
                 [System.DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain()
@@ -67,30 +200,58 @@ function Get-AdAccountEvidence {
                 )
                 [System.DirectoryServices.ActiveDirectory.Domain]::GetDomain($ctx)
             }
-            $resolvedDomain = $adDomain.Name
-            $rootDn = $adDomain.GetDirectoryEntry().Properties['distinguishedName'].Value
+            if ([string]::IsNullOrWhiteSpace($resolvedDomain)) { $resolvedDomain = $adDomain.Name }
+            if ([string]::IsNullOrWhiteSpace($rootDn)) {
+                $rootDn = $adDomain.GetDirectoryEntry().Properties['distinguishedName'].Value
+            }
         }
         catch [System.DirectoryServices.ActiveDirectory.ActiveDirectoryObjectNotFoundException] {
-            return [PSCustomObject]@{
-                Status               = 'NOT_COLLECTED'
-                Reason               = 'Computer is not joined to an Active Directory domain'
-                Detail               = 'Skipped (computer is not domain-joined).'
-                Domain               = ''
-                Users                = @()
-                PrivilegedMembers    = @()
-                DomainPasswordPolicy = @()
+            if ([string]::IsNullOrWhiteSpace($rootDn)) {
+                return [PSCustomObject]@{
+                    Status               = 'NOT_COLLECTED'
+                    Reason               = 'Computer is not joined to an Active Directory domain'
+                    Detail               = 'Skipped (computer is not domain-joined).'
+                    Domain               = ''
+                    ExactLastLogon       = [bool]$ExactLastLogon
+                    DcsQueried           = @()
+                    DcsUnreachable       = @()
+                    Users                = @()
+                    PrivilegedMembers    = @()
+                    DomainPasswordPolicy = @()
+                }
             }
         }
         catch [System.DirectoryServices.ActiveDirectory.ActiveDirectoryOperationException] {
-            return [PSCustomObject]@{
-                Status               = 'NOT_COLLECTED'
-                Reason               = 'Domain could not be contacted'
-                Detail               = "Skipped (domain '$DomainName' unreachable)."
-                Domain               = $DomainName
-                Users                = @()
-                PrivilegedMembers    = @()
-                DomainPasswordPolicy = @()
+            if ([string]::IsNullOrWhiteSpace($rootDn)) {
+                return [PSCustomObject]@{
+                    Status               = 'NOT_COLLECTED'
+                    Reason               = 'Domain could not be contacted'
+                    Detail               = "Skipped (domain '$DomainName' unreachable)."
+                    Domain               = $DomainName
+                    ExactLastLogon       = [bool]$ExactLastLogon
+                    DcsQueried           = @()
+                    DcsUnreachable       = @()
+                    Users                = @()
+                    PrivilegedMembers    = @()
+                    DomainPasswordPolicy = @()
+                }
             }
+        }
+    }
+
+    $exactTicksBySid = @{}
+    $dcsQueried = @()
+    $dcsUnreachable = @()
+    $exactQueried = $false
+
+    if ($ExactLastLogon -and $null -ne $adDomain) {
+        $dcNames = @($adDomain.DomainControllers | ForEach-Object { $_.Name } | Sort-Object -Unique)
+        if ($dcNames.Count -gt 0) {
+            $dcSweep = Get-AdDomainControllerLastLogons -DcNames $dcNames -SearchBaseDn $rootDn
+            $exactTicksBySid = $dcSweep.MaxTicksBySid
+            $dcsQueried = @($dcSweep.QueriedDcs)
+            $dcsUnreachable = @($dcSweep.UnreachableDcs)
+            $exactQueried = ($dcsQueried.Count -gt 0)
         }
     }
 
@@ -127,7 +288,11 @@ function Get-AdAccountEvidence {
                 $whenCreated = Get-LdapScalar -Properties $props -AttributeName 'whencreated'
                 $whenChanged = Get-LdapScalar -Properties $props -AttributeName 'whenchanged'
                 $spnCount = if ($props.Contains('serviceprincipalname')) { $props['serviceprincipalname'].Count } else { 0 }
-                $lastLogonIso = ConvertFrom-AdFileTime -FileTime (Get-LdapScalar -Properties $props -AttributeName 'lastlogontimestamp')
+                $replicatedRaw = Get-LdapScalar -Properties $props -AttributeName 'lastlogontimestamp'
+                $replicatedTicks = ConvertFrom-AdFileTimeTicks -FileTime $replicatedRaw
+                $lastLogonIso = ConvertFrom-AdFileTime -FileTime $replicatedRaw
+                $exactTicks = if ($sidString -and $exactTicksBySid.ContainsKey($sidString)) { [int64]$exactTicksBySid[$sidString] } else { [int64]0 }
+                $resolvedLogon = Resolve-AdEffectiveLastLogon -ExactTicks $exactTicks -ReplicatedTicks $replicatedTicks -ExactQueried $exactQueried
 
                 $users.Add([PSCustomObject]@{
                     Domain                = $resolvedDomain
@@ -152,8 +317,10 @@ function Get-AdAccountEvidence {
                     WhenCreatedUtc        = if ($whenCreated -is [DateTime]) { $whenCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) } else { $null }
                     WhenChangedUtc        = if ($whenChanged -is [DateTime]) { $whenChanged.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) } else { $null }
                     PasswordLastSetUtc    = ConvertFrom-AdFileTime -FileTime (Get-LdapScalar -Properties $props -AttributeName 'pwdlastset')
-                    # lastLogonTimestamp lags 9-14 days by design; fine for dormant checks, not exact login times.
+                    # lastLogonTimestamp lags 9-14 days by design; use -ExactLastLogon for per-DC lastLogon.
                     LastLogonTimestampUtc = if ($null -ne $lastLogonIso) { $lastLogonIso } else { 'unavailable' }
+                    ExactLastLogonUtc     = $resolvedLogon.ExactLastLogonUtc
+                    LastLogonSource       = $resolvedLogon.LastLogonSource
                     AccountExpiresUtc     = ConvertFrom-AdFileTime -FileTime (Get-LdapScalar -Properties $props -AttributeName 'accountexpires')
                     DistinguishedName     = [string](Get-LdapScalar -Properties $props -AttributeName 'distinguishedname')
                 })
@@ -310,11 +477,34 @@ function Get-AdAccountEvidence {
         $rootEntry.Dispose()
     }
 
+    $adStatus = 'COLLECTED'
+    $adReason = ''
+    $dcNote = ''
+    if ($ExactLastLogon) {
+        $totalDcs = $dcsQueried.Count + $dcsUnreachable.Count
+        if ($dcsQueried.Count -eq 0) {
+            $adStatus = 'PARTIAL'
+            $adReason = 'No domain controllers responded to ExactLastLogon queries; used lastLogonTimestamp.'
+            $dcNote = "; exact lastLogon unavailable (0/$totalDcs DCs)"
+        }
+        elseif ($dcsUnreachable.Count -gt 0) {
+            $adStatus = 'PARTIAL'
+            $adReason = "ExactLastLogon could not reach: $($dcsUnreachable -join ', ')"
+            $dcNote = "; exact lastLogon from $($dcsQueried.Count)/$totalDcs DCs"
+        }
+        else {
+            $dcNote = "; exact lastLogon from $($dcsQueried.Count)/$totalDcs DCs"
+        }
+    }
+
     return [PSCustomObject]@{
-        Status               = 'COLLECTED'
-        Reason               = ''
-        Detail               = "$($users.Count) users, $($privMembers.Count) privileged memberships, $($policies.Count) password policies ($resolvedDomain)."
+        Status               = $adStatus
+        Reason               = $adReason
+        Detail               = "$($users.Count) users, $($privMembers.Count) privileged memberships, $($policies.Count) password policies ($resolvedDomain$dcNote)."
         Domain               = $resolvedDomain
+        ExactLastLogon       = [bool]$ExactLastLogon
+        DcsQueried           = $dcsQueried
+        DcsUnreachable       = $dcsUnreachable
         Users                = @($users | Sort-Object -Property SamAccountName, ObjectSid)
         PrivilegedMembers    = @($privMembers | Sort-Object -Property PrivilegedGroup, MemberSamAccountName, MemberSid)
         DomainPasswordPolicy = @($policies | Sort-Object -Property PolicyType, Precedence, PolicyName)

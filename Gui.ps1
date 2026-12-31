@@ -550,8 +550,10 @@ function New-AppWindowIcon {
                                           ToolTip="Active Directory users, nested admin groups, and password policies"/>
                                 <CheckBox Name="ChkLocalHost" Content="This computer" IsChecked="True" Margin="0,0,22,0"
                                           ToolTip="Local users, local Administrators, password/lockout policy, and Windows audit policy"/>
-                                <CheckBox Name="ChkSecEvents" Content="Security log" IsChecked="True"
+                                <CheckBox Name="ChkSecEvents" Content="Security log" IsChecked="True" Margin="0,0,22,0"
                                           ToolTip="Account and group changes (Event IDs 1102, 4720, 4722, 4725, 4726, 4728, 4729, 4732, 4733, 4756, 4757)"/>
+                                <CheckBox Name="ChkExactLastLogon" Content="Exact last logon" IsChecked="False"
+                                          ToolTip="Query non-replicated lastLogon across all reachable domain controllers (avoids the 9-14 day lastLogonTimestamp lag)"/>
                             </StackPanel>
                         </Grid>
 
@@ -870,7 +872,7 @@ foreach ($ctrlName in @(
     'BdrElevationWarning', 'TxtStatus', 'PrgBusy', 'TxtHostMeta', 'BtnToggleTheme', 'MainTabs',
     'TxtOutputRoot', 'BtnBrowseOutput', 'TxtEngagementRef', 'TxtDomainName', 'LblDomainHint',
     'DtpPeriodStart', 'DtpPeriodEnd', 'TxtExtraGroups', 'LblExtraGroupsHint',
-    'ChkAdAccess', 'ChkLocalHost', 'ChkSecEvents',
+    'ChkAdAccess', 'ChkLocalHost', 'ChkSecEvents', 'ChkExactLastLogon',
     'BtnRunCollection', 'BtnOpenBundleDir', 'BtnReviewCollected',
     'TxtResultsHint', 'GridControlSummary', 'ExpIntegrity',
     'TxtLastBundlePath', 'TxtLastManifestSha', 'BtnCopyManifestHash',
@@ -1289,6 +1291,8 @@ function Show-SourceDetailWindow {
         $adUserRows = @(if (Test-Path -LiteralPath $adUsersPath -PathType Leaf) {
             Import-Csv -LiteralPath $adUsersPath | ForEach-Object {
                 $perms = if ($_.ObjectSid -and $groupsBySid.ContainsKey($_.ObjectSid)) { ($groupsBySid[$_.ObjectSid] -join ', ') } else { 'Standard user' }
+                $exactCol = $_.PSObject.Properties['ExactLastLogonUtc']
+                $effectiveLogon = if ($null -ne $exactCol -and -not [string]::IsNullOrWhiteSpace([string]$exactCol.Value)) { [string]$exactCol.Value } else { $_.LastLogonTimestampUtc }
                 [PSCustomObject]@{
                     SamAccountName        = $_.SamAccountName
                     DisplayName           = $_.DisplayName
@@ -1296,7 +1300,7 @@ function Show-SourceDetailWindow {
                     IsEnabled             = $_.IsEnabled
                     Permissions           = $perms
                     PasswordNeverExpires  = $_.PasswordNeverExpires
-                    LastLogonTimestampUtc = $_.LastLogonTimestampUtc
+                    LastLogonTimestampUtc = $effectiveLogon
                 }
             }
         })
@@ -1647,6 +1651,12 @@ $ui.BtnBrowseReportOut.Add_Click({
     }
 })
 
+$ui.ChkAdAccess.Add_Checked({ $ui.ChkExactLastLogon.IsEnabled = $true })
+$ui.ChkAdAccess.Add_Unchecked({
+    $ui.ChkExactLastLogon.IsChecked = $false
+    $ui.ChkExactLastLogon.IsEnabled = $false
+})
+
 $ui.BtnRunCollection.Add_Click({
     $outRoot = $ui.TxtOutputRoot.Text.Trim()
     $engRef = $ui.TxtEngagementRef.Text.Trim()
@@ -1689,6 +1699,7 @@ $ui.BtnRunCollection.Add_Click({
 
     $domText = $ui.TxtDomainName.Text.Trim()
     if (-not [string]::IsNullOrWhiteSpace($domText)) { $invokeParams['DomainName'] = $domText }
+    if ($ui.ChkAdAccess.IsChecked -and $ui.ChkExactLastLogon.IsChecked) { $invokeParams['ExactLastLogon'] = $true }
 
     $extraText = $ui.TxtExtraGroups.Text.Trim()
     if (-not [string]::IsNullOrWhiteSpace($extraText)) {

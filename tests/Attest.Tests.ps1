@@ -308,6 +308,55 @@ Describe 'Scope Accuracy, Findings, and UAR Export' {
         @($emptyAdResults | Where-Object { $_.Result -eq 'No match found' }).Count | Should -Be 3
     }
 
+    It 'merges exact lastLogon across multiple DCs and uses exact timestamps in dormancy and termination checks' {
+        . $script:CollectorsPath
+        $tOld = ([DateTime]::new(2026, 8, 1, 10, 0, 0, [DateTimeKind]::Utc)).ToFileTimeUtc()
+        $tMid = ([DateTime]::new(2026, 11, 3, 12, 0, 0, [DateTimeKind]::Utc)).ToFileTimeUtc()
+        $tNew = ([DateTime]::new(2026, 12, 18, 9, 30, 0, [DateTimeKind]::Utc)).ToFileTimeUtc()
+
+        $merged = Merge-AdLastLogonTicks -DcSnapshots @(
+            @{ 'S-1-5-21-1-2-3-1001' = $tOld; 'S-1-5-21-1-2-3-1002' = $tMid },
+            @{ 'S-1-5-21-1-2-3-1001' = $tNew }
+        )
+        $merged['S-1-5-21-1-2-3-1001'] | Should -Be $tNew
+        $merged['S-1-5-21-1-2-3-1002'] | Should -Be $tMid
+
+        # Exact tick wins when >= replicated; replicated wins if an unreachable DC had a fresher logon.
+        $resExact = Resolve-AdEffectiveLastLogon -ExactTicks $tNew -ReplicatedTicks $tOld -ExactQueried $true
+        $resExact.ExactLastLogonUtc | Should -Be '2026-12-18T09:30:00Z'
+        $resExact.LastLogonSource | Should -Be 'lastLogon'
+
+        $resFallback = Resolve-AdEffectiveLastLogon -ExactTicks $tOld -ReplicatedTicks $tNew -ExactQueried $true
+        $resFallback.ExactLastLogonUtc | Should -Be '2026-12-18T09:30:00Z'
+        $resFallback.LastLogonSource | Should -Be 'lastLogonTimestamp'
+
+        $resNotQueried = Resolve-AdEffectiveLastLogon -ExactTicks 0 -ReplicatedTicks $tOld -ExactQueried $false
+        $resNotQueried.ExactLastLogonUtc | Should -Be ''
+        $resNotQueried.LastLogonSource | Should -Be 'lastLogonTimestamp'
+
+        # Verify Review and Termination checks prefer ExactLastLogonUtc (0-day skew for exact lastLogon).
+        $exactBundle = Join-Path $script:ReviewSandbox 'exact-logon-bundle'
+        $exactArt = Join-Path $exactBundle 'artifacts'
+        [void][System.IO.Directory]::CreateDirectory($exactArt)
+        Write-Utf8NoBom -LiteralPath (Join-Path $exactBundle 'manifest.json') -Content '{"collected_at_utc_end":"2026-12-20T00:00:00Z","controls":{}}'
+        $exactAdCsv = @(
+            'Domain,SamAccountName,UserPrincipalName,DisplayName,EmployeeId,Mail,Department,Title,ObjectSid,IsEnabled,PasswordNeverExpires,PasswordNotRequired,ReversibleEncryption,SmartCardRequired,TrustedForDelegation,DoesNotRequirePreAuth,UacRaw,AdminCount,HasSpn,WhenCreatedUtc,WhenChangedUtc,PasswordLastSetUtc,LastLogonTimestampUtc,ExactLastLogonUtc,LastLogonSource,AccountExpiresUtc,DistinguishedName'
+            'example.local,active-user,active@example.local,Active User,20001,active@example.local,IT,Eng,S-1-5-21-1-2-3-2001,true,false,false,false,false,false,false,512,,false,2025-01-01T00:00:00Z,2026-01-01T00:00:00Z,2026-01-01T00:00:00Z,2026-08-01T10:00:00Z,2026-12-18T09:30:00Z,lastLogon,,CN=active-user,DC=example,DC=local'
+            'example.local,tuser02,test.user02@example.local,Test User 02,10002,test.user02@example.local,IT,Admin,S-1-5-21-1-2-3-2002,false,false,false,false,false,false,false,514,,false,2025-01-01T00:00:00Z,2026-11-02T18:00:00Z,2026-01-01T00:00:00Z,2026-11-03T12:00:00Z,2026-11-03T12:00:00Z,lastLogon,,CN=tuser02,DC=example,DC=local'
+        ) -join "`n"
+        Write-Utf8NoBom -LiteralPath (Join-Path $exactArt 'ad-users.csv') -Content ($exactAdCsv + "`n")
+
+        # active-user has stale LastLogonTimestampUtc (141d) but fresh ExactLastLogonUtc (2d) -> NOT dormant.
+        $ex = @(Get-BundleExceptions -BundlePath $exactBundle -InactivityDays 90)
+        @($ex | Where-Object { $_.Rule -eq 'Dormant account' -and $_.Subject -eq 'active-user' }).Count | Should -Be 0
+
+        # tuser02 is disabled and logged on 1 day after termination (2026-11-02T17:30Z -> 2026-11-03T12:00Z);
+        # exact lastLogon removes the 14-day skew buffer and catches it as Post-termination logon.
+        $depSample = Join-Path $script:RepoRoot 'samples\terminations.sample.csv'
+        $termResults = @(Test-TerminatedUsers -BundlePath $exactBundle -TerminationCsvPath $depSample)
+        ($termResults | Where-Object { $_.Account -eq 'tuser02' }).Result | Should -Be 'Post-termination logon'
+    }
+
     It 'aligns TerminatedUsers.pq column aliases with samples/terminations.sample.csv' {
         $sampleHeader = (Get-Content -LiteralPath (Join-Path $script:RepoRoot 'samples\terminations.sample.csv') -TotalCount 1) -split ','
         $pqText = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'powerquery\TerminatedUsers.pq') -Raw

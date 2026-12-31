@@ -75,20 +75,32 @@ let
             if loaded = null then #table(expectedCols, {}) else Table.PromoteHeaders(loaded, [PromoteAllScalars = true]),
 
     AdHeaders = ReadCsvOrEmpty("artifacts\ad-users.csv", {"SamAccountName", "UserPrincipalName", "EmployeeId", "Mail", "ObjectSid", "IsEnabled", "WhenChangedUtc", "LastLogonTimestampUtc", "DistinguishedName"}),
+    AdWithExactCols =
+        let
+            withExact = if Table.HasColumns(AdHeaders, "ExactLastLogonUtc") then AdHeaders else Table.AddColumn(AdHeaders, "ExactLastLogonUtc", each null, type nullable text),
+            withSource = if Table.HasColumns(withExact, "LastLogonSource") then withExact else Table.AddColumn(withExact, "LastLogonSource", each null, type nullable text)
+        in
+            withSource,
     AdClean = Table.Buffer(
-        Table.TransformColumns(
-            Table.AddColumn(
+        Table.AddColumn(
+            Table.TransformColumns(
                 Table.AddColumn(
-                    Table.AddColumn(AdHeaders, "_AdEmpKey", each NormKey([EmployeeId]), type nullable text),
-                    "_AdUpnKey", each NormKey([UserPrincipalName]), type nullable text
+                    Table.AddColumn(
+                        Table.AddColumn(AdWithExactCols, "_AdEmpKey", each NormKey([EmployeeId]), type nullable text),
+                        "_AdUpnKey", each NormKey([UserPrincipalName]), type nullable text
+                    ),
+                    "_AdMailKey", each NormKey([Mail]), type nullable text
                 ),
-                "_AdMailKey", each NormKey([Mail]), type nullable text
+                {
+                    {"IsEnabled", ParseBool, type nullable logical},
+                    {"WhenChangedUtc", ParseUtc, type nullable datetimezone},
+                    {"LastLogonTimestampUtc", ParseUtc, type nullable datetimezone},
+                    {"ExactLastLogonUtc", ParseUtc, type nullable datetimezone}
+                }
             ),
-            {
-                {"IsEnabled", ParseBool, type nullable logical},
-                {"WhenChangedUtc", ParseUtc, type nullable datetimezone},
-                {"LastLogonTimestampUtc", ParseUtc, type nullable datetimezone}
-            }
+            "_EffectiveLastLogonUtc",
+            each if [ExactLastLogonUtc] <> null then [ExactLastLogonUtc] else [LastLogonTimestampUtc],
+            type nullable datetimezone
         )
     ),
 
@@ -100,7 +112,8 @@ let
         Table.AddColumn(
             Table.ExpandTableColumn(
                 EmpMatchesRaw, "AdMatch",
-                {"SamAccountName", "ObjectSid", "IsEnabled", "LastLogonTimestampUtc", "DistinguishedName"}
+                {"SamAccountName", "ObjectSid", "IsEnabled", "_EffectiveLastLogonUtc", "LastLogonSource", "DistinguishedName"},
+                {"SamAccountName", "ObjectSid", "IsEnabled", "LastLogonTimestampUtc", "LastLogonSource", "DistinguishedName"}
             ),
             "MatchSource", each "Directory", type text
         ),
@@ -126,7 +139,8 @@ let
         Table.AddColumn(
             Table.ExpandTableColumn(
                 EmailMatchesRaw, "AdMatch",
-                {"SamAccountName", "ObjectSid", "IsEnabled", "LastLogonTimestampUtc", "DistinguishedName"}
+                {"SamAccountName", "ObjectSid", "IsEnabled", "_EffectiveLastLogonUtc", "LastLogonSource", "DistinguishedName"},
+                {"SamAccountName", "ObjectSid", "IsEnabled", "LastLogonTimestampUtc", "LastLogonSource", "DistinguishedName"}
             ),
             "MatchSource", each "Directory", type text
         ),
@@ -148,7 +162,7 @@ let
         )
     ),
     LocalRenamed = Table.RenameColumns(LocalClean, {{"Sid", "ObjectSid"}, {"LastLogonUtc", "LastLogonTimestampUtc"}}),
-    LocalWithDn = Table.AddColumn(LocalRenamed, "DistinguishedName", each null, type nullable text),
+    LocalWithDn = Table.AddColumn(Table.AddColumn(LocalRenamed, "LastLogonSource", each "local", type nullable text), "DistinguishedName", each null, type nullable text),
 
     LocalPrefixRaw = Table.NestedJoin(
         Table.SelectRows(TermBase, each [_TermPrefixKey] <> null), {"_TermPrefixKey"},
@@ -159,7 +173,7 @@ let
         Table.AddColumn(
             Table.ExpandTableColumn(
                 LocalPrefixRaw, "LocalMatch",
-                {"SamAccountName", "ObjectSid", "IsEnabled", "LastLogonTimestampUtc", "DistinguishedName"}
+                {"SamAccountName", "ObjectSid", "IsEnabled", "LastLogonTimestampUtc", "LastLogonSource", "DistinguishedName"}
             ),
             "MatchSource", each "Local user", type text
         ),
@@ -175,7 +189,7 @@ let
         Table.AddColumn(
             Table.ExpandTableColumn(
                 LocalNoDotRaw, "LocalMatch",
-                {"SamAccountName", "ObjectSid", "IsEnabled", "LastLogonTimestampUtc", "DistinguishedName"}
+                {"SamAccountName", "ObjectSid", "IsEnabled", "LastLogonTimestampUtc", "LastLogonSource", "DistinguishedName"}
             ),
             "MatchSource", each "Local user", type text
         ),
@@ -193,12 +207,15 @@ let
                 Table.AddColumn(
                     Table.AddColumn(
                         Table.AddColumn(
-                            Table.AddColumn(UnmatchedBase, "SamAccountName", each null, type nullable text),
-                            "ObjectSid", each null, type nullable text
+                            Table.AddColumn(
+                                Table.AddColumn(UnmatchedBase, "SamAccountName", each null, type nullable text),
+                                "ObjectSid", each null, type nullable text
+                            ),
+                            "IsEnabled", each null, type nullable logical
                         ),
-                        "IsEnabled", each null, type nullable logical
+                        "LastLogonTimestampUtc", each null, type nullable datetimezone
                     ),
-                    "LastLogonTimestampUtc", each null, type nullable datetimezone
+                    "LastLogonSource", each null, type nullable text
                 ),
                 "DistinguishedName", each null, type nullable text
             ),
@@ -219,7 +236,8 @@ let
                 isRehired = rehireUtc <> null and termUtc <> null and rehireUtc > termUtc,
                 slaDeadline = if termUtc = null then null else termUtc + #duration(0, RevocationSlaHours, 0, 0),
                 hoursPastTerm = if termUtc = null then null else Duration.TotalHours(AsOfUtc - termUtc),
-                skewDays = if r[MatchSource] = "Directory" then ReplicationSkewBufferDays else 0,
+                isExactAd = r[MatchSource] = "Directory" and r[LastLogonSource] <> null and Comparer.OrdinalIgnoreCase(r[LastLogonSource], "lastLogon") = 0,
+                skewDays = if r[MatchSource] = "Directory" and not isExactAd then ReplicationSkewBufferDays else 0,
                 postTermLogon =
                     r[LastLogonTimestampUtc] <> null and
                     termUtc <> null and

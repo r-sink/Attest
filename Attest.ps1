@@ -26,6 +26,8 @@ param(
     [ValidateRange(1, 500000)]
     [int]$MaxSecurityEvents = 25000,
 
+    [switch]$ExactLastLogon,
+
     [switch]$SummaryOnly
 )
 
@@ -175,7 +177,8 @@ function Register-Artifact {
 }
 
 if ($Controls -contains 'AD_ACCESS') {
-    [void](Write-AuditTrailEntry -Session $session -EventType 'CONTROL_START' -Status 'RUNNING' -ControlId 'AD_ACCESS' -Detail 'Querying Active Directory')
+    $adStartDetail = if ($ExactLastLogon) { 'Querying Active Directory (with ExactLastLogon across DCs)' } else { 'Querying Active Directory' }
+    [void](Write-AuditTrailEntry -Session $session -EventType 'CONTROL_START' -Status 'RUNNING' -ControlId 'AD_ACCESS' -Detail $adStartDetail)
 
     $defaultPrivGroups = @(
         'Domain Admins', 'Enterprise Admins', 'Schema Admins', 'Administrators',
@@ -184,12 +187,18 @@ if ($Controls -contains 'AD_ACCESS') {
     )
     $allPrivGroups = @($defaultPrivGroups + $AdditionalPrivilegedGroups | Select-Object -Unique)
 
-    $adEvidence = Get-AdAccountEvidence -DomainName $DomainName -SearchBaseDn $SearchBaseDn -PrivilegedGroupNames $allPrivGroups
-    $controlStatuses['AD_ACCESS'] = [ordered]@{
+    $adEvidence = Get-AdAccountEvidence -DomainName $DomainName -SearchBaseDn $SearchBaseDn -PrivilegedGroupNames $allPrivGroups -ExactLastLogon:$ExactLastLogon
+    $adControlMeta = [ordered]@{
         status = $adEvidence.Status
         reason = $adEvidence.Reason
         detail = $adEvidence.Detail
     }
+    if ($ExactLastLogon) {
+        $adControlMeta['exact_last_logon'] = $true
+        $adControlMeta['dcs_queried'] = @($adEvidence.DcsQueried)
+        $adControlMeta['dcs_unreachable'] = @($adEvidence.DcsUnreachable)
+    }
+    $controlStatuses['AD_ACCESS'] = $adControlMeta
 
     [void](Write-AuditTrailEntry -Session $session -EventType 'CONTROL_END' -Status $adEvidence.Status -ControlId 'AD_ACCESS' -Detail $adEvidence.Detail)
 
@@ -200,7 +209,8 @@ if ($Controls -contains 'AD_ACCESS') {
         'PasswordNeverExpires', 'PasswordNotRequired', 'ReversibleEncryption',
         'SmartCardRequired', 'TrustedForDelegation', 'DoesNotRequirePreAuth',
         'UacRaw', 'AdminCount', 'HasSpn', 'WhenCreatedUtc', 'WhenChangedUtc',
-        'PasswordLastSetUtc', 'LastLogonTimestampUtc', 'AccountExpiresUtc', 'DistinguishedName'
+        'PasswordLastSetUtc', 'LastLogonTimestampUtc', 'ExactLastLogonUtc', 'LastLogonSource',
+        'AccountExpiresUtc', 'DistinguishedName'
     )
 
     Register-Artifact -ControlId 'AD_ACCESS' -FileName 'ad-privileged-members.csv' -Rows $adEvidence.PrivilegedMembers `

@@ -630,11 +630,12 @@ function Get-BundleExceptions {
         if ($usr.PasswordNeverExpires -ieq 'true' -and ($usr.DistinguishedName -notmatch 'OU=Service Accounts')) {
             $exceptions.Add((New-ExceptionRecord 'Medium' 'Active Directory' 'Password never expires' $usr.SamAccountName 'Non-service account set to non-expiring password.'))
         }
-        $lastLogon = Parse-OptionalUtc -Text $usr.LastLogonTimestampUtc
-        if ($null -ne $lastLogon) {
-            $daysInactive = [math]::Round(($asOfUtc - $lastLogon).TotalDays, 0)
+        $logonInfo = Resolve-AdRowLastLogon -Row $usr
+        if ($null -ne $logonInfo.Timestamp) {
+            $daysInactive = [math]::Round(($asOfUtc - $logonInfo.Timestamp).TotalDays, 0)
             if ($daysInactive -gt $InactivityDays) {
-                $exceptions.Add((New-ExceptionRecord 'Medium' 'Active Directory' 'Dormant account' $usr.SamAccountName "Last logon timestamp was $daysInactive days before snapshot."))
+                $label = if ($logonInfo.IsExact) { 'Last logon' } else { 'Last logon timestamp' }
+                $exceptions.Add((New-ExceptionRecord 'Medium' 'Active Directory' 'Dormant account' $usr.SamAccountName "$label was $daysInactive days before snapshot."))
             }
         }
         else {
@@ -686,6 +687,33 @@ function Get-RowField {
         }
     }
     return ''
+}
+
+function Resolve-AdRowLastLogon {
+    param([object]$Row)
+
+    $exactProp = $Row.PSObject.Properties['ExactLastLogonUtc']
+    $srcProp = $Row.PSObject.Properties['LastLogonSource']
+    $src = if ($null -ne $srcProp) { [string]$srcProp.Value } else { '' }
+
+    if ($null -ne $exactProp) {
+        $exactText = [string]$exactProp.Value
+        $exactDt = Parse-OptionalUtc -Text $exactText
+        if ($null -ne $exactDt) {
+            return [PSCustomObject]@{
+                Timestamp = $exactDt
+                Text      = $exactText
+                IsExact   = ($src -ieq 'lastLogon')
+            }
+        }
+    }
+
+    $repText = if ($Row.PSObject.Properties['LastLogonTimestampUtc']) { [string]$Row.LastLogonTimestampUtc } else { 'unavailable' }
+    return [PSCustomObject]@{
+        Timestamp = Parse-OptionalUtc -Text $repText
+        Text      = $repText
+        IsExact   = $false
+    }
 }
 
 function Test-TerminatedUsers {
@@ -762,12 +790,13 @@ function Test-TerminatedUsers {
                 $rowMatched = $true
                 if ($ad.SamAccountName) { [void]$matchedAdSams.Add($ad.SamAccountName.Trim()) }
                 $enabled = ($ad.IsEnabled -ieq 'true')
-                $lastLogon = Parse-OptionalUtc -Text $ad.LastLogonTimestampUtc
+                $logonInfo = Resolve-AdRowLastLogon -Row $ad
+                $skewDays = if ($logonInfo.IsExact) { 0 } else { 14 }
                 $status = if ($isReturned) { 'Rehired (excluded)' }
                           elseif ($null -eq $depUtc) { 'Missing termination date' }
                           elseif ($enabled -and $asOfUtc -gt $depUtc.AddHours($SlaHours)) { 'Active after termination' }
                           elseif ($enabled) { 'Active (within grace period)' }
-                          elseif ($null -ne $lastLogon -and $lastLogon -gt $depUtc.AddDays(14)) { 'Post-termination logon' }
+                          elseif ($null -ne $logonInfo.Timestamp -and $logonInfo.Timestamp -gt $depUtc.AddDays($skewDays)) { 'Post-termination logon' }
                           else { 'Disabled' }
 
                 $findings.Add([PSCustomObject]@{
@@ -777,7 +806,7 @@ function Test-TerminatedUsers {
                     MatchSource    = 'Directory'
                     TerminationUtc = if ($null -ne $depUtc) { $depUtc.ToString('yyyy-MM-dd') } else { '' }
                     IsEnabled      = $enabled
-                    LastLogon      = $ad.LastLogonTimestampUtc
+                    LastLogon      = $logonInfo.Text
                     Result         = $status
                 })
             }
@@ -869,7 +898,7 @@ function Export-UserAccessReview {
                 Department     = if ($uInfo) { $uInfo.Department } else { '' }
                 IsEnabled      = $pm.IsEnabled
                 MembershipType = $membership
-                LastLogonUtc   = if ($uInfo) { $uInfo.LastLogonTimestampUtc } else { 'unavailable' }
+                LastLogonUtc   = if ($uInfo) { (Resolve-AdRowLastLogon -Row $uInfo).Text } else { 'unavailable' }
                 Reviewer       = ''
                 Decision       = ''
                 ReviewDate     = ''

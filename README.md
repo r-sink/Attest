@@ -53,7 +53,7 @@ Because Attest is an unsigned PowerShell script that enumerates local and Active
 - Tested locally on Windows 11 (PowerShell 5.1), Pester, and using a Windows 2022 Server VM provisioned with [AutomatedLab](https://github.com/AutomatedLab/AutomatedLab); the directory LDAP collector has NOT been tested against a live multi-domain forest yet.
 - Non-elevated runs skip `auditpol` and the Security event log.
 - Entra ID / Microsoft 365 is NOT supported yet.
-- AD `lastLogonTimestamp` lags by roughly 9 to 14 days by design (Active Directory only replicates it periodically to cut down on domain controller traffic; I am currently searching for an alternative).
+- AD `lastLogonTimestamp` lags by roughly 9 to 14 days by design (pass `-ExactLastLogon` to query `lastLogon` across reachable DCs instead).
 
 ## Credits =)
 
