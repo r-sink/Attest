@@ -6,7 +6,7 @@ param(
     [string]$OutputRoot,
 
     [ValidatePattern('^[A-Za-z0-9._-]+$')]
-    [string]$EngagementRef = 'REVIEW-2026',
+    [string]$EngagementRef = "REVIEW-$([DateTime]::UtcNow.Year)",
 
     [string[]]$Controls = @('AD_ACCESS', 'LOCAL_HOST', 'SECURITY_EVENTS'),
 

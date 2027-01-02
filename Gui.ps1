@@ -514,7 +514,7 @@ function New-AppWindowIcon {
                                     <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="*"/>
                                 </Grid.ColumnDefinitions>
-                                <TextBox Name="TxtEngagementRef" Text="REVIEW-2026" FontFamily="Consolas"/>
+                                <TextBox Name="TxtEngagementRef" FontFamily="Consolas"/>
                                 <TextBlock Grid.Column="1" Text="Directory domain" VerticalAlignment="Center" Margin="18,0,10,0"/>
                                 <Grid Grid.Column="2">
                                     <TextBox Name="TxtDomainName" FontFamily="Consolas"/>
@@ -899,6 +899,7 @@ $ui.TxtHostMeta.Text = "$env:COMPUTERNAME  |  $operatorName  |  PS $($PSVersionT
 $todayUtc = [DateTime]::UtcNow.Date
 $defaultOutputDir = Join-Path -Path $kitRoot -ChildPath 'output'
 $ui.TxtOutputRoot.Text = $defaultOutputDir
+$ui.TxtEngagementRef.Text = "REVIEW-$($todayUtc.Year)"
 $ui.DtpPeriodStart.SelectedDate = $todayUtc.AddDays(-90)
 $ui.DtpPeriodEnd.SelectedDate = $todayUtc
 

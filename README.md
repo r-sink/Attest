@@ -13,7 +13,7 @@ Open the desktop UI:
 OR run from the command line:
 
 ```powershell
-$bundle = .\Attest.ps1 -OutputRoot 'C:\AuditEvidence' -EngagementRef 'REVIEW-2026'
+$bundle = .\Attest.ps1 -OutputRoot 'C:\AuditEvidence' -EngagementRef 'REVIEW-2027'
 .\Verify.ps1 -BundlePath $bundle.BundlePath -ExpectedManifestSha256 $bundle.ManifestSha256
 ```
 
@@ -32,7 +32,7 @@ For Intune, ConfigMgr, RMMs, or scheduled jobs, use `-SummaryOnly` to print a si
 
 ```powershell
 .\Attest.ps1 -OutputRoot '.\output' -DaysBack 30 -SummaryOnly
-.\Verify.ps1 -BundlePath '.\output\REVIEW-2026_...' -SummaryOnly
+.\Verify.ps1 -BundlePath '.\output\REVIEW-2027_...' -SummaryOnly
 ```
 
 `Attest.ps1` exit codes: `0` pass, `1` findings, `2` partial/skipped sources, `3` error (`Verify.ps1`: `0` verified, `1` failed, `2` error). If launched from 32-bit PowerShell, `Attest.ps1` automatically relaunches itself in 64-bit via `Sysnative`.
