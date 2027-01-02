@@ -202,7 +202,13 @@ function Get-AdAccountEvidence {
             }
             if ([string]::IsNullOrWhiteSpace($resolvedDomain)) { $resolvedDomain = $adDomain.Name }
             if ([string]::IsNullOrWhiteSpace($rootDn)) {
-                $rootDn = $adDomain.GetDirectoryEntry().Properties['distinguishedName'].Value
+                $domEntry = $adDomain.GetDirectoryEntry()
+                try {
+                    $rootDn = $domEntry.Properties['distinguishedName'].Value
+                }
+                finally {
+                    if ($null -ne $domEntry) { $domEntry.Dispose() }
+                }
             }
         }
         catch [System.DirectoryServices.ActiveDirectory.ActiveDirectoryObjectNotFoundException] {
@@ -244,15 +250,24 @@ function Get-AdAccountEvidence {
     $dcsUnreachable = @()
     $exactQueried = $false
 
-    if ($ExactLastLogon -and $null -ne $adDomain) {
-        $dcNames = @($adDomain.DomainControllers | ForEach-Object { $_.Name } | Sort-Object -Unique)
-        if ($dcNames.Count -gt 0) {
-            $dcSweep = Get-AdDomainControllerLastLogons -DcNames $dcNames -SearchBaseDn $rootDn
-            $exactTicksBySid = $dcSweep.MaxTicksBySid
-            $dcsQueried = @($dcSweep.QueriedDcs)
-            $dcsUnreachable = @($dcSweep.UnreachableDcs)
-            $exactQueried = ($dcsQueried.Count -gt 0)
+    $dcNames = @()
+    if ($null -ne $adDomain) {
+        try {
+            if ($ExactLastLogon) {
+                $dcNames = @($adDomain.DomainControllers | ForEach-Object { $_.Name } | Sort-Object -Unique)
+            }
         }
+        finally {
+            $adDomain.Dispose()
+        }
+    }
+
+    if ($ExactLastLogon -and $dcNames.Count -gt 0) {
+        $dcSweep = Get-AdDomainControllerLastLogons -DcNames $dcNames -SearchBaseDn $rootDn
+        $exactTicksBySid = $dcSweep.MaxTicksBySid
+        $dcsQueried = @($dcSweep.QueriedDcs)
+        $dcsUnreachable = @($dcSweep.UnreachableDcs)
+        $exactQueried = ($dcsQueried.Count -gt 0)
     }
 
     $ldapRootPath = if ([string]::IsNullOrWhiteSpace($resolvedDomain)) { "LDAP://$rootDn" } else { "LDAP://$resolvedDomain/$rootDn" }
